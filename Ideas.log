@@ -1,0 +1,12 @@
+Privilege kernel execution
+MPU-enforced memory protection
+Private memory regions
+Kernel-managed shared memory
+System calls for controlled data publication
+
+Shared memory dictionary (key,timestamp,value,type,len)
+Synchronisation, sequence counters and atomic publications
+
+Interprocessor communication
+
+Hub75 LED matrix control
