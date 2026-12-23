@@ -41,6 +41,14 @@ struct process_create_args
     size_t heap_size;
 };
 
+struct thread_spawn_args
+{
+    const char *name;
+    thread_entry_t entry;
+    void *arg;
+    size_t stack_size;
+};
+
 static struct thread *create_process(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size, uint32_t *id, bool service);
 static void process_exit_impl(void);
 static void kernel_message_text_impl(const char *category, enum severity severity, const char *message);
@@ -49,6 +57,8 @@ static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, u
 static bool process_writable(const struct thread *t, uintptr_t address, size_t size);
 static bool process_readable(const struct thread *t, uintptr_t address, size_t size);
 static bool process_string(const struct thread *t, const char *text, size_t limit, bool writable);
+static struct thread *process_owner(const struct thread *t);
+static bool heap_free_block(struct thread *owner, void *memory);
 
 #define CALL(number, a, b, c) arch_syscall(KERNEL_SYSCALL_##number, (uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c))
 #define CONSOLE_INVALID (UINTPTR_MAX)
@@ -129,6 +139,7 @@ static struct heap_block heap_blocks[KERNEL_MAX_HEAP_BLOCKS];
 static uint32_t heap_used;
 static uint32_t heap_peak;
 static uint32_t heap_stack_bytes; // how much of heap_used is thread stacks
+static uint32_t thread_stack_bytes;
 static uint32_t arena_bytes;
 static uint32_t kernel_stack_peak[KERNEL_CORES];
 // The thread each core is running. NULL until that core's first switch.
@@ -271,6 +282,30 @@ static struct thread *self(void)
     return kernel_current[arch_core()];
 }
 
+static struct thread *process_owner(const struct thread *t)
+{
+    if (!t || !t->process_id)
+    {
+        return NULL;
+    }
+
+    if (t->process_owner)
+    {
+        return (struct thread *)t;
+    }
+
+    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    {
+        struct thread *owner = &threads[i];
+        if (owner->process_owner && owner->process_id == t->process_id && owner->state != THREAD_UNUSED)
+        {
+            return owner;
+        }
+    }
+
+    return NULL;
+}
+
 static bool range_contains(uintptr_t start, size_t size, uintptr_t address, size_t length)
 {
     return start && address >= start && address - start <= size && length <= size - (address - start);
@@ -288,7 +323,7 @@ static bool process_writable(const struct thread *t, uintptr_t address, size_t s
         return true;
     }
 
-    if (!t->arena_owned)
+    if (!t->arena)
     {
         return false;
     }
@@ -374,6 +409,10 @@ static void init_thread(struct thread *t, const char *name, uint8_t *stack, size
     t->ready_waiting = false;
     t->heap_bytes = 0;
     t->storage = NULL;
+    t->process_id = 0;
+    t->parent_id = 0;
+    t->process_owner = false;
+    t->thread_stack_allocation = NULL;
     t->heap_operation = false;
     t->cancel_pending = false;
     t->cancel_requested = false;
@@ -403,6 +442,44 @@ static void idle_thread(void *arg)
     }
 }
 
+static void terminate_children(uint32_t process_id)
+{
+    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    {
+        struct thread *t = &threads[i];
+        if (t->process_owner || t->process_id != process_id || t->state == THREAD_UNUSED)
+        {
+            continue;
+        }
+
+        t->state = t->on_core ? THREAD_EXITING : THREAD_UNUSED;
+        t->ready_waiting = false;
+        if (!t->on_core)
+        {
+            release_process_mutexes(t);
+        }
+    }
+}
+
+static void cancel_children(uint32_t process_id)
+{
+    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    {
+        struct thread *t = &threads[i];
+        if (t->process_owner || t->process_id != process_id || t->state == THREAD_UNUSED)
+        {
+            continue;
+        }
+
+        t->cancel_requested = true;
+        if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED)
+        {
+            t->waiting_for = NULL;
+            ready(t, arch_micros());
+        }
+    }
+}
+
 static void process_exit_impl(void)
 {
     // From here on no scheduler chooses this thread again. Its slot and
@@ -410,9 +487,15 @@ static void process_exit_impl(void)
     // which is when kernel_pick_next() clears on_core. The stack is given
     // back to the heap some time after that, by free_ended_stacks().
     uint32_t lock = arch_lock();
-    self()->state = THREAD_UNUSED;
-    self()->ready_waiting = false;
-    bool woke = release_process_mutexes(self());
+    struct thread *t = self();
+    if (t->process_owner)
+    {
+        terminate_children(t->process_id);
+    }
+
+    t->state = THREAD_UNUSED;
+    t->ready_waiting = false;
+    bool woke = release_process_mutexes(t);
     arch_unlock(lock);
     if (woke)
     {
@@ -464,6 +547,11 @@ static bool process_kill_impl(uint32_t id)
             t->cancel_pending = true;
             arch_unlock(lock);
             return true;
+        }
+
+        if (t->process_owner)
+        {
+            terminate_children(t->process_id);
         }
 
         if (t == self())
@@ -518,11 +606,26 @@ static bool process_cancel_impl(uint32_t id)
 
         if (t->cancel_requested)
         {
+            if (t->process_owner)
+            {
+                cancel_children(t->process_id);
+            }
+
             arch_unlock(lock);
+            if (t->process_owner)
+            {
+                arch_wake_cores();
+            }
+
             return true;
         }
 
         t->cancel_requested = true;
+        if (t->process_owner)
+        {
+            cancel_children(t->process_id);
+        }
+
         if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED)
         {
             t->waiting_for = NULL;
@@ -547,7 +650,13 @@ static bool process_cancelled_impl(void)
 {
     uint32_t lock = arch_lock();
     struct thread *t = self();
-    bool cancelled = t && t->cancel_requested;
+    bool cancelled = false;
+    if (t)
+    {
+        struct thread *owner = process_owner(t);
+        cancelled = t->cancel_requested || (t->process_id && !t->process_owner && (!owner || owner->cancel_requested));
+    }
+
     arch_unlock(lock);
     return cancelled;
 }
@@ -555,6 +664,11 @@ static bool process_cancelled_impl(void)
 bool process_cancelled(void)
 {
     return arch_privileged() ? process_cancelled_impl() : CALL(CANCELLED, 0, 0, 0);
+}
+
+bool thread_cancelled(void)
+{
+    return process_cancelled();
 }
 
 static bool process_cancel_requested_impl(uint32_t id)
@@ -623,7 +737,7 @@ static uint32_t process_current_id_impl(void)
 {
     uint32_t lock = arch_lock();
     struct thread *t = self();
-    uint32_t id = t && (t->arena_owned || !t->privileged) ? t->id : 0;
+    uint32_t id = t ? t->process_id : 0;
     arch_unlock(lock);
     return id;
 }
@@ -631,6 +745,20 @@ static uint32_t process_current_id_impl(void)
 uint32_t process_current_id(void)
 {
     return arch_privileged() ? process_current_id_impl() : CALL(CURRENT_ID, 0, 0, 0);
+}
+
+uint32_t thread_current_id(void)
+{
+    if (!arch_privileged())
+    {
+        return CALL(THREAD_CURRENT_ID, 0, 0, 0);
+    }
+
+    uint32_t lock = arch_lock();
+    struct thread *t = self();
+    uint32_t id = t && t->process_id ? t->id : 0;
+    arch_unlock(lock);
+    return id;
 }
 
 static bool kernel_is_idle_impl(uint32_t id)
@@ -1133,7 +1261,8 @@ static struct heap_block *free_block(void)
 
 static bool owns_block(const struct heap_block *b, const struct thread *t)
 {
-    return b->owner == t && b->owner_id == t->id;
+    struct thread *owner = process_owner(t);
+    return owner && b->owner == owner && b->owner_id == owner->id;
 }
 
 static void heap_merge(struct thread *t)
@@ -1172,6 +1301,25 @@ static void heap_merge(struct thread *t)
             return;
         }
     }
+}
+
+static bool heap_free_block(struct thread *owner, void *memory)
+{
+    for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
+    {
+        struct heap_block *b = &heap_blocks[i];
+        if (b->owner && b->allocated && b->start == (uintptr_t)memory && owns_block(b, owner))
+        {
+            heap_used -= b->requested;
+            owner->heap_bytes -= b->requested;
+            b->requested = 0;
+            b->allocated = false;
+            heap_merge(owner);
+            return true;
+        }
+    }
+
+    return false;
 }
 
 static void *heap_release(struct thread *t)
@@ -1271,18 +1419,15 @@ static void kernel_free_impl(void *memory)
     uint32_t heap_lock = arch_heap_lock();
     uint32_t lock = arch_lock();
     struct thread *t = self();
+    struct thread *owner = process_owner(t);
     for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
     {
         struct heap_block *b = &heap_blocks[i];
         if (b->owner && b->allocated && b->start == (uintptr_t)memory)
         {
-            if (t && owns_block(b, t))
+            if (owner && owns_block(b, t))
             {
-                heap_used -= b->requested;
-                t->heap_bytes -= b->requested;
-                b->requested = 0;
-                b->allocated = false;
-                heap_merge(t);
+                heap_free_block(owner, memory);
             }
 
             else
@@ -1326,9 +1471,41 @@ static void free_ended_stacks(void)
     for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
     {
         struct thread *t = &threads[slot];
-        if (t->state == THREAD_UNUSED && !t->on_core && t->arena_owned)
+        if (!t->process_owner && t->state == THREAD_UNUSED && !t->on_core && t->thread_stack_allocation)
         {
-            freed[count++] = heap_release(t);
+            freed[count++] = t->thread_stack_allocation;
+            thread_stack_bytes -= t->stack_size;
+            heap_stack_bytes -= t->stack_size;
+            heap_used -= t->stack_size;
+            t->thread_stack_allocation = NULL;
+            t->stack_limit = NULL;
+            t->arena = NULL;
+            t->heap_start = NULL;
+            t->heap_size = 0;
+        }
+    }
+
+    for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
+    {
+        struct thread *t = &threads[slot];
+        if (t->process_owner && t->state == THREAD_UNUSED && !t->on_core && t->arena_owned)
+        {
+            bool children_live = false;
+            for (unsigned child = 0; child < KERNEL_MAX_THREADS; child++)
+            {
+                struct thread *c = &threads[child];
+                if (!c->process_owner && c->process_id == t->process_id &&
+                    (c->on_core || c->state != THREAD_UNUSED || c->thread_stack_allocation))
+                {
+                    children_live = true;
+                    break;
+                }
+            }
+
+            if (!children_live)
+            {
+                freed[count++] = heap_release(t);
+            }
         }
     }
 
@@ -1345,7 +1522,7 @@ static void *kernel_malloc_impl(size_t size)
     free_ended_stacks();
     uint32_t heap_lock = arch_heap_lock();
     uint32_t lock = arch_lock();
-    void *memory = heap_allocate(self(), size);
+    void *memory = heap_allocate(process_owner(self()), size);
     arch_unlock(lock);
     arch_heap_unlock(heap_lock);
     return memory;
@@ -1364,6 +1541,7 @@ static void kernel_heap_info_impl(struct heap_info *info)
     info->used = heap_used;
     info->peak = heap_peak;
     info->stacks = heap_stack_bytes;
+    info->thread_stack_bytes = thread_stack_bytes;
     info->quarantined = 0;
     info->arena_bytes = arena_bytes;
     sample_kernel_stack(arch_core());
@@ -1402,13 +1580,108 @@ static struct thread *available_process(void)
     for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
     {
         struct thread *t = &threads[slot];
-        if (t->state == THREAD_UNUSED && !t->on_core)
+        if (t->state == THREAD_UNUSED && !t->on_core && !t->arena_owned && !t->thread_stack_allocation)
         {
             return t;
         }
     }
 
     return NULL;
+}
+
+static uint32_t thread_spawn_impl(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
+{
+    struct thread *caller = self();
+    struct thread *owner = process_owner(caller);
+    if (!owner || owner->cancel_requested || owner->state == THREAD_EXITING || !name || !entry ||
+        !arch_flash_contains((uintptr_t)entry, 1) ||
+        (arg && !process_readable(caller, (uintptr_t)arg, 1)))
+    {
+        return 0;
+    }
+
+    if (stack_size < MIN_STACK_SIZE)
+    {
+        stack_size = MIN_STACK_SIZE;
+    }
+
+    if (stack_size > KERNEL_ARENA_SIZE - KERNEL_ARENA_GUARD)
+    {
+        return 0;
+    }
+
+    stack_size = (stack_size + 31) & ~(size_t)31;
+    if (stack_size > KERNEL_ARENA_SIZE - KERNEL_ARENA_GUARD)
+    {
+        return 0;
+    }
+
+    free_ended_stacks();
+    uint32_t heap_lock = arch_heap_lock();
+    uint32_t lock = arch_lock();
+    struct thread *available = available_process();
+    if (!available)
+    {
+        arch_unlock(lock);
+        arch_heap_unlock(heap_lock);
+        return 0;
+    }
+
+    arch_unlock(lock);
+    arch_heap_unlock(heap_lock);
+    void *allocation = malloc(stack_size + 2 * KERNEL_ARENA_GUARD - 1);
+    if (!allocation)
+    {
+        return 0;
+    }
+
+    uint8_t *stack = (uint8_t *)(((uintptr_t)allocation + 2 * KERNEL_ARENA_GUARD - 1) & ~(uintptr_t)31);
+    heap_lock = arch_heap_lock();
+    lock = arch_lock();
+    available = available_process();
+    owner = process_owner(caller);
+    if (!available || !owner || owner->cancel_requested || owner->state == THREAD_EXITING)
+    {
+        arch_unlock(lock);
+        arch_heap_unlock(heap_lock);
+        free(allocation);
+        return 0;
+    }
+
+    memset(stack, STACK_FILL, stack_size);
+    init_thread(available, name, stack, stack_size, entry, arg);
+    available->process_id = owner->process_id;
+    available->parent_id = caller->id;
+    available->process_owner = false;
+    available->privileged = owner->privileged;
+    available->arena = owner->arena;
+    available->heap_start = owner->heap_start;
+    available->heap_size = owner->heap_size;
+    available->thread_stack_allocation = allocation;
+    thread_stack_bytes += stack_size;
+    heap_stack_bytes += stack_size;
+    heap_used += stack_size;
+    if (heap_used > heap_peak)
+    {
+        heap_peak = heap_used;
+    }
+
+    uint32_t id = available->id;
+    arch_unlock(lock);
+    arch_heap_unlock(heap_lock);
+    arch_wake_cores();
+    return id;
+}
+
+uint32_t thread_spawn(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
+{
+    if (arch_privileged())
+    {
+        return thread_spawn_impl(name, entry, arg, stack_size);
+    }
+
+    struct thread_spawn_args args = {name, entry, arg, stack_size};
+    return CALL(THREAD_SPAWN, &args, 0, 0);
 }
 
 static struct thread *create_process(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size, uint32_t *id, bool service)
@@ -1508,6 +1781,8 @@ static struct thread *create_process(const char *name, process_entry_t entry, vo
     init_thread(available, name, stack, stack_size, entry, arg);
     available->privileged = service;
     available->arena_owned = true;
+    available->process_owner = true;
+    available->process_id = available->id;
     available->arena = arena;
     available->arena_allocation = allocation;
     available->heap_start = stack + stack_size;
@@ -1646,6 +1921,8 @@ static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
         }
 
         info[count].id = t->id;
+        info[count].process_id = t->process_id;
+        info[count].parent_id = t->parent_id;
         copy_process_name(info[count].name_storage, t->name);
         info[count].name = info[count].name_storage;
         info[count].idle = i >= KERNEL_MAX_THREADS;
@@ -2030,7 +2307,7 @@ struct thread *kernel_pick_next(void)
     next->run_start = now;
     kernel_current[core] = next;
     arch_set_privilege(next->privileged);
-    if (next->arena_owned)
+    if (next->arena)
     {
         arch_set_process_memory((uintptr_t)next->stack_limit, next->stack_size,
                                 (uintptr_t)next->heap_start, next->heap_size);
@@ -2114,7 +2391,7 @@ bool kernel_process_fault_details(uint32_t cfsr, uint32_t address, uint32_t pc, 
 {
     uint32_t lock = arch_lock();
     struct thread *t = self();
-    if (!t || t->privileged || !t->arena_owned)
+    if (!t || t->privileged || !t->arena)
     {
         arch_unlock(lock);
         return false;
@@ -2160,7 +2437,8 @@ void *process_storage(void)
 
     uint32_t lock = arch_lock();
     struct thread *t = self();
-    void *storage = t ? t->storage : NULL;
+    struct thread *owner = process_owner(t);
+    void *storage = owner ? owner->storage : NULL;
     arch_unlock(lock);
     return storage;
 }
@@ -2175,9 +2453,10 @@ void process_set_storage(void *storage)
 
     uint32_t lock = arch_lock();
     struct thread *t = self();
-    if (t)
+    struct thread *owner = process_owner(t);
+    if (owner)
     {
-        t->storage = storage;
+        owner->storage = storage;
     }
 
     arch_unlock(lock);
@@ -2616,6 +2895,21 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
         return process_exists_impl(a);
     case KERNEL_SYSCALL_CURRENT_ID:
         return process_current_id_impl();
+    case KERNEL_SYSCALL_THREAD_CURRENT_ID:
+        return caller && caller->process_id ? caller->id : 0;
+    case KERNEL_SYSCALL_THREAD_SPAWN:
+        if (a && process_writable(caller, a, sizeof(struct thread_spawn_args)))
+        {
+            const struct thread_spawn_args *args = (const struct thread_spawn_args *)a;
+            if (process_string(caller, args->name, KERNEL_PROCESS_NAME_SIZE, false) &&
+                arch_flash_contains((uintptr_t)args->entry, 1) &&
+                (!args->arg || process_readable(caller, (uintptr_t)args->arg, 1)))
+            {
+                return thread_spawn_impl(args->name, args->entry, args->arg, args->stack_size);
+            }
+        }
+
+        return 0;
     case KERNEL_SYSCALL_IS_IDLE:
         return kernel_is_idle_impl(a);
     case KERNEL_SYSCALL_SERVICE:
@@ -2790,11 +3084,11 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
 
         return SHARED_INVALID;
     case KERNEL_SYSCALL_STORAGE_GET:
-        return (uintptr_t)(caller ? caller->storage : NULL);
+        return (uintptr_t)(process_owner(caller) ? process_owner(caller)->storage : NULL);
     case KERNEL_SYSCALL_STORAGE_SET:
-        if (caller && (!a || process_writable(caller, a, 1)))
+        if (process_owner(caller) && (!a || process_writable(caller, a, 1)))
         {
-            caller->storage = (void *)a;
+            process_owner(caller)->storage = (void *)a;
         }
 
         break;

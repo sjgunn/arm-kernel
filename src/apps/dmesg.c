@@ -68,7 +68,7 @@ static int main(int argc, char **argv)
 
 const struct process app_dmesg = {
     .name = "dmesg",
-    .help = "show the kernel's messages, oldest first",
+    .help = "Displays messages from the kernel and processes' message buffer, oldest first",
     .usage = "usage: dmesg\n",
     .shell = true,
     .entry = main,

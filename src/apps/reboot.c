@@ -7,12 +7,8 @@
 
 static int main(int argc, char **argv)
 {
+    (void)argc;
     (void)argv;
-    if (argc != 1)
-    {
-        process_printf(app_reboot.usage);
-        return EXIT_FAILURE;
-    }
 
     process_printf("rebooting...\n");
 
@@ -23,7 +19,7 @@ static int main(int argc, char **argv)
 
 const struct process app_reboot = {
     .name = "reboot",
-    .help = "reboot the Pico and run the flashed firmware",
+    .help = "Reboot the device",
     .usage = "usage: reboot\n",
     .shell = true,
     .entry = main,

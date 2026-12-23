@@ -9,7 +9,16 @@
 [x] Drop THREAD_OVERFLOWED and THREAD_FAULTED; terminate faulting processes
 [x] Drop PROCESS_MAX_SESSIONS; track all scheduler slots and allocate arenas on demand
 [x] Native process structure
+[x] Nested threads within a process
 [x] Move processes.x up a level
+[x] Sync top and shared view formats
+[x] Process to have threads and top to show a tree-view
+[ ] Real-time processing, no context switches for the current process
 [ ] Interprocessor communication
-[ ] Hub75 LED matrix control
 [ ] Load a process from external storage
+[ ] Extend console, up down, left right navigation, history...
+[ ] Commenting
+[ ] Purpose readme
+[x] Startup configuration, apps to run on startup
+[ ] Hub75 LED matrix control
+[ ] Rebuild and understand blink

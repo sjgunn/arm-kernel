@@ -157,7 +157,8 @@ int main(void)
     assert(!threads[1].privileged);
     process_info_t info[KERNEL_MAX_PROCESS_INFO + 1];
     assert(kernel_process_info(info, KERNEL_MAX_PROCESS_INFO + 1) == 2);
-    assert(info[0].id == parent && info[1].id == child);
+    assert(info[0].id == parent && info[0].process_id == parent && !info[0].parent_id);
+    assert(info[1].id == child && info[1].process_id == child && !info[1].parent_id);
 
     size_t shared_size = 0;
     unsigned before_shared = calls;
@@ -237,6 +238,23 @@ int main(void)
     assert(shared_count() == 1);
     struct shared_pool_info shared;
     assert(shared_info_result(&shared) == SHARED_OK && shared.count == 1);
+    uint32_t worker_id = thread_spawn("worker", entry, NULL, 256);
+    assert(worker_id && worker_id != parent);
+    struct thread *worker = &threads[2];
+    assert(worker->process_id == parent && worker->parent_id == parent && !worker->process_owner);
+    kernel_current[0] = worker;
+    struct thread_spawn_args *args = kernel_malloc(sizeof *args);
+    assert(args);
+    *args = (struct thread_spawn_args){.name = "grandchild", .entry = entry, .stack_size = 256};
+    uint32_t grandchild = (uint32_t)arch_syscall(KERNEL_SYSCALL_THREAD_SPAWN, (uintptr_t)args, 0, 0);
+    assert(grandchild && grandchild != worker_id);
+    kernel_free(args);
+    kernel_current[0] = &threads[0];
+    assert(threads[3].process_id == parent && threads[3].parent_id == worker_id);
+    assert(kernel_process_info(info, KERNEL_MAX_PROCESS_INFO + 1) == 4);
+    assert(info[2].id == worker_id && info[2].process_id == parent && info[2].parent_id == parent);
+    assert(info[3].id == grandchild && info[3].process_id == parent && info[3].parent_id == worker_id);
+    assert(process_cancel(worker_id));
 
     assert(kernel_syscall(999, 0, 0, 0) == 0);
     assert(kernel_message_read(&position, &message) && strcmp(message.text, "unknown syscall") == 0);

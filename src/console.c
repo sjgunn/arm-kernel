@@ -9,6 +9,7 @@
 
 #include "process.h"
 #include "kernel.h"
+#include "startup.h"
 #include "pico/stdlib.h"
 
 #define IDLE_SLEEP_MS 10 // how long the thread sleeps when no key is waiting
@@ -245,7 +246,9 @@ void console_thread(void *arg)
     (void)arg;
 
     console_lock();
+    startup_init();
     console_write("multi console (type help)\n");
+    startup_run();
     show_prompt();
     console_unlock();
     kernel_console_drain();
@@ -265,4 +268,32 @@ void console_thread(void *arg)
             thread_sleep(IDLE_SLEEP_MS);
         }
     }
+}
+
+bool parse_int(const char *text, uint32_t *id)
+{
+    uint32_t value = 0;
+    if (!*text)
+    {
+        return false;
+    }
+
+    for (; *text; text++)
+    {
+        if (*text < '0' || *text > '9')
+        {
+            return false;
+        }
+
+        unsigned digit = (unsigned)(*text - '0');
+        if (value > (UINT32_MAX - digit) / 10)
+        {
+            return false;
+        }
+
+        value = value * 10 + digit;
+    }
+
+    *id = value;
+    return true;
 }

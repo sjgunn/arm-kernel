@@ -37,7 +37,7 @@ static int main(int argc, char **argv)
 
 const struct process app_run = {
     .name = "run",
-    .help = "[--stack bytes] <process> [args]: start in the background",
+    .help = "Starts a process running in the background",
     .usage = "usage: run [--stack <bytes>] <process> [args]\n",
     .shell = true,
     .entry = main,

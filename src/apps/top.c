@@ -4,12 +4,15 @@
 
 #include "../process.h"
 #include "../kernel.h"
+#include "format.h"
 
 struct task_table
 {
     struct thread_info info[KERNEL_MAX_THREAD_INFO];
     uint32_t shown_id[KERNEL_MAX_THREAD_INFO];
     uint64_t shown_cpu_us[KERNEL_MAX_THREAD_INFO][KERNEL_CORES];
+    unsigned parent[KERNEL_MAX_THREAD_INFO];
+    unsigned order[KERNEL_MAX_THREAD_INFO];
     uint32_t shown_at_tick;
     uint64_t shown_idle_us[KERNEL_CORES];
     struct kernel_load load;
@@ -29,6 +32,8 @@ struct task_table
 #define CPU_BAR_PADDING (TABLE_WIDTH - 63)
 #define RAM_BAR_PADDING (TABLE_WIDTH - 79)
 #define SUMMARY_PADDING (TABLE_WIDTH - 16)
+#define TREE_MAX_DEPTH 8
+#define TREE_TAIL_DEPTH 3
 // CP437 178 and 176, encoded as UTF-8 for the serial terminal.
 #define BAR_FULL "\xe2\x96\x93"
 #define BAR_EMPTY "\xe2\x96\x91"
@@ -119,6 +124,155 @@ static void command_name(uint32_t id, const char *name, char *command)
     }
 }
 
+static unsigned find_thread(const struct task_table *table, uint32_t id)
+{
+    if (id)
+    {
+        for (unsigned i = 0; i < table->count; i++)
+        {
+            if (table->info[i].id == id)
+            {
+                return i;
+            }
+        }
+    }
+
+    return table->count;
+}
+
+static unsigned parent_index(const struct task_table *table, unsigned index)
+{
+    const struct thread_info *thread = &table->info[index];
+    if (thread->idle)
+    {
+        return table->count;
+    }
+
+    unsigned parent = find_thread(table, thread->parent_id);
+    if (parent < table->count && table->info[parent].idle)
+    {
+        parent = table->count;
+    }
+
+    if (parent == table->count && thread->process_id != thread->id)
+    {
+        parent = find_thread(table, thread->process_id);
+    }
+
+    return parent != index ? parent : table->count;
+}
+
+static bool parent_chain_valid(const struct task_table *table, unsigned index)
+{
+    unsigned parent = table->parent[index];
+    for (unsigned i = 0; parent < table->count && i < table->count; i++)
+    {
+        if (parent == index)
+        {
+            return false;
+        }
+
+        parent = table->parent[parent];
+    }
+
+    return parent == table->count;
+}
+
+static unsigned child_index(const struct task_table *table, unsigned parent, unsigned after)
+{
+    for (unsigned i = after; i < table->count; i++)
+    {
+        if (table->parent[i] == parent)
+        {
+            return i;
+        }
+    }
+
+    return table->count;
+}
+
+static void build_tree(struct task_table *table)
+{
+    for (unsigned i = 0; i < table->count; i++)
+    {
+        table->parent[i] = parent_index(table, i);
+    }
+
+    for (unsigned i = 0; i < table->count; i++)
+    {
+        if (!parent_chain_valid(table, i))
+        {
+            table->parent[i] = table->count;
+        }
+    }
+
+    unsigned stack[KERNEL_MAX_THREAD_INFO];
+    unsigned depth = 0, next = 0, position = 0;
+    while (position < table->count)
+    {
+        unsigned parent = depth ? stack[depth - 1] : table->count;
+        unsigned child = child_index(table, parent, next);
+        if (child < table->count)
+        {
+            table->order[position++] = child;
+            stack[depth++] = child;
+            next = 0;
+        }
+
+        else if (depth)
+        {
+            next = stack[--depth] + 1;
+        }
+
+        else
+        {
+            break;
+        }
+    }
+}
+
+static bool last_sibling(const struct task_table *table, unsigned index)
+{
+    return child_index(table, table->parent[index], index + 1) == table->count;
+}
+
+static unsigned tree_prefix(const struct task_table *table, unsigned index, char *prefix)
+{
+    unsigned depth = 0;
+    for (unsigned parent = table->parent[index]; parent < table->count; parent = table->parent[parent])
+    {
+        depth++;
+    }
+
+    unsigned first = depth > TREE_MAX_DEPTH ? depth - TREE_TAIL_DEPTH + 1 : 1;
+    unsigned width = 0, used = 0;
+    if (first > 1)
+    {
+        memcpy(prefix, "... ", 4);
+        used = 4;
+        width = 4;
+    }
+
+    for (unsigned level = first; level <= depth; level++)
+    {
+        unsigned ancestor = index;
+        for (unsigned d = depth; d > level; d--)
+        {
+            ancestor = table->parent[ancestor];
+        }
+
+        bool last = last_sibling(table, ancestor);
+        const char *segment = level == depth ? (last ? "└─ " : "├─ ") : (last ? "   " : "│  ");
+        size_t length = strlen(segment);
+        memcpy(prefix + used, segment, length);
+        used += (unsigned)length;
+        width += 3;
+    }
+
+    prefix[used] = '\0';
+    return width;
+}
+
 // Each frame is shown whole, while the caller holds the console lock for
 // process_command_line() and process_print_begin() keeps it together.
 static void render(struct task_table *table)
@@ -126,6 +280,7 @@ static void render(struct task_table *table)
     static const char filled_glyphs[] = "▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓";
     static const char empty_glyphs[] = "░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░";
     unsigned count = table->count;
+    build_tree(table);
     uint32_t now = table->load.ticks;
     uint32_t ticks = now - table->shown_at_tick;
     uint64_t elapsed_us = (uint64_t)ticks * KERNEL_TICK_MS * 1000;
@@ -193,7 +348,7 @@ static void render(struct task_table *table)
     struct heap_info heap;
     kernel_heap_info(&heap);
     uint32_t fixed = cpu->static_ram_bytes + cpu->scratch_ram_bytes;
-    uint32_t used = fixed + heap.arena_bytes;
+    uint32_t used = fixed + heap.arena_bytes + heap.thread_stack_bytes;
     uint32_t heap_used = heap.used >= heap.stacks ? heap.used - heap.stacks : 0;
     percent = cpu->ram_bytes ? (uint32_t)(((uint64_t)used * 100 + cpu->ram_bytes / 2) / cpu->ram_bytes) : 0;
     filled = cpu->ram_bytes ? (uint32_t)((uint64_t)used * CPU_BAR_WIDTH / cpu->ram_bytes) : 0;
@@ -211,20 +366,22 @@ static void render(struct task_table *table)
     process_printf(FRAME "║ " RESET "%s%*s" FRAME " ║" RESET "\n", scratch, TABLE_WIDTH - 4 - (int)strlen(scratch), "");
 
     process_print(FRAME "╠════════╤══════════╤═══╤══════╤══════╤═════════════╤═════════════╤════════╤═══════════════════════════════════════════════════╣" RESET "\n");
-    process_print(FRAME "║" RESET " PID    " FRAME "│" RESET " STATE    " FRAME "│" RESET " C " FRAME "│" RESET " CPU% " FRAME "│" RESET " WAIT " FRAME "│" RESET " CPU TIME    " FRAME "│" RESET " STACK       " FRAME "│" RESET " HEAP   " FRAME "│" RESET);
-    process_printf(RESET " %-*s " FRAME "║" RESET "\n", COMMAND_WIDTH, "COMMAND");
+    process_print(FRAME "║ PID    │ STATE    │ C │ CPU% │ WAIT │ CPU TIME    │ STACK       │ HEAP   │");
+    process_printf(" %-*s ║" RESET "\n", COMMAND_WIDTH, "COMMAND");
     process_print(FRAME "╟────────┼──────────┼───┼──────┼──────┼─────────────┼─────────────┼────────┼───────────────────────────────────────────────────╢" RESET "\n");
 
     unsigned long stack_used = 0;
     unsigned long stack_size = 0;
     for (unsigned i = 0; i < count; i++)
     {
-        unsigned previous = previous_index(table, table->info[i].id, i);
-        uint64_t used = table->info[i].cpu_us;
+        unsigned index = table->order[i];
+        const struct thread_info *thread = &table->info[index];
+        unsigned previous = previous_index(table, thread->id, index);
+        uint64_t used = thread->cpu_us;
         unsigned active_cores = 0;
         for (unsigned core = 0; core < KERNEL_CORES; core++)
         {
-            uint64_t core_used = table->info[i].cpu_us_core[core];
+            uint64_t core_used = thread->cpu_us_core[core];
             if (previous < KERNEL_MAX_THREAD_INFO)
             {
                 uint64_t before = table->shown_cpu_us[previous][core];
@@ -244,12 +401,12 @@ static void render(struct task_table *table)
             percent = 100;
         }
 
-        uint32_t total = (uint32_t)(table->info[i].cpu_us / 1000);
+        uint32_t total = (uint32_t)(thread->cpu_us / 1000);
         char wait[5] = "-";
-        if (!table->info[i].idle)
+        if (!thread->idle)
         {
-            uint64_t age = table->info[i].age_us;
-            unsigned wait_percent = age ? (unsigned)((table->info[i].cpu_wait_us * 100 + age / 2) / age) : 0;
+            uint64_t age = thread->age_us;
+            unsigned wait_percent = age ? (unsigned)((thread->cpu_wait_us * 100 + age / 2) / age) : 0;
             if (wait_percent > 100)
             {
                 wait_percent = 100;
@@ -259,45 +416,50 @@ static void render(struct task_table *table)
         }
 
         char core[] = "-";
-        if (table->info[i].core >= 0)
+        if (thread->core >= 0)
         {
-            snprintf(core, sizeof core, "%c", 48 + table->info[i].core);
+            snprintf(core, sizeof core, "%c", 48 + thread->core);
         }
 
-        const char *state = thread_state_name(&table->info[i]);
-        const char *color = state_color(&table->info[i]);
-        command_name(table->info[i].id, table->info[i].name, scratch);
+        const char *state = thread_state_name(thread);
+        const char *color = state_color(thread);
+        command_name(thread->id, thread->name, scratch);
         size_t length = strlen(scratch);
-        bool truncated = length > COMMAND_WIDTH;
-        size_t shown = truncated ? COMMAND_WIDTH - 3 : length;
-        size_t name_length = strcspn(scratch, " \t");
+        char prefix[COMMAND_WIDTH + 1], command[COMMAND_WIDTH + 1];
+        unsigned prefix_width = tree_prefix(table, index, prefix);
+        unsigned available = COMMAND_WIDTH - prefix_width;
+        bool truncated = length > available;
+        size_t shown = truncated ? available - 3 : length;
+        fit_text(command, available + 1, scratch);
+        size_t name_length = strcspn(command, " \t");
         if (name_length > shown)
         {
             name_length = shown;
         }
 
-        int padding = COMMAND_WIDTH - (int)shown - (truncated ? 3 : 0);
+        int padding = (int)available - (int)shown - (truncated ? 3 : 0);
 
-        process_printf(FRAME "║" RESET " %6lu " FRAME "│" RESET " %s%-8s%s " FRAME "│" RESET " %s " FRAME "│" RESET " %s%3lu%%%s " FRAME "│" RESET " %4s " FRAME "│" RESET " %6lu.%03lus " FRAME "│" RESET " %5lu/%5lu " FRAME "│" RESET " %6lu " FRAME "│" RESET " %.*s" DIM "%.*s%s" RESET "%*s " FRAME "║" RESET "\n",
-                       (unsigned long)table->info[i].id,
+        process_printf(FRAME "║" RESET " %6lu " FRAME "│" RESET " %s%-8s%s " FRAME "│" RESET " %s " FRAME "│" RESET " %s%3lu%%%s " FRAME "│" RESET " %4s " FRAME "│" RESET " %6lu.%03lus " FRAME "│" RESET " %5lu/%5lu " FRAME "│" RESET " %6lu " FRAME "│" RESET " %s%s%s%.*s" DIM "%.*s%s" RESET "%*s " FRAME "║" RESET "\n",
+                       (unsigned long)thread->id,
                        color,
                        state,
                        RESET,
                        core,
-                       load_color(table->info[i].idle ? 100 - percent : percent, table->info[i].idle ? GREEN : RESET),
+                       load_color(thread->idle ? 100 - percent : percent, thread->idle ? GREEN : RESET),
                        (unsigned long)percent,
                        RESET,
                        wait,
                        (unsigned long)(total / 1000),
                        (unsigned long)(total % 1000),
-                       (unsigned long)table->info[i].stack_peak,
-                       (unsigned long)table->info[i].stack_size,
-                       (unsigned long)table->info[i].heap_bytes,
-                       (int)name_length, scratch, (int)(shown - name_length), scratch + name_length,
+                       (unsigned long)thread->stack_peak,
+                       (unsigned long)thread->stack_size,
+                       (unsigned long)thread->heap_bytes,
+                       prefix_width ? DIM : "", prefix, prefix_width ? RESET : "",
+                       (int)name_length, command, (int)(shown - name_length), command + name_length,
                        truncated ? "..." : "", padding, "");
 
-        stack_used += table->info[i].stack_peak;
-        stack_size += table->info[i].stack_size;
+        stack_used += thread->stack_peak;
+        stack_size += thread->stack_size;
     }
 
     process_print(FRAME "╠════════╧══════════╧═══╧══════╧══════╧═════════════╪═════════════╪════════╪═══════════════════════════════════════════════════╣\n" RESET);
@@ -354,8 +516,8 @@ static int main(int argc, char **argv)
 
 const struct process app_top = {
     .name = "top",
-    .help = "one process snapshot; use watch -n 1000 top for live view",
+    .help = "Shows the process/thread tree snapshot; use watch -n 1000 top for live view",
     .usage = "usage: top\n",
-    .stack_size = 1024,
+    .stack_size = 2048,
     .entry = main,
 };

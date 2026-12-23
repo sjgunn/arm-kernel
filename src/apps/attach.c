@@ -17,7 +17,13 @@ static int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    if (process_attach(id))
+    else if (kernel_process_service(id) || process_is_idle(id))
+    {
+        process_printf("Cannot attach to a system process\n");
+        return EXIT_FAILURE;
+    }
+
+    else if (process_attach(id))
     {
         process_printf("attached to process %lu; Ctrl-C detaches\n", (unsigned long)id);
     }
@@ -32,7 +38,7 @@ static int main(int argc, char **argv)
 
 const struct process app_attach = {
     .name = "attach",
-    .help = "<pid>: bring a background process to the foreground",
+    .help = "Attaches the console to a background process",
     .usage = "usage: attach <pid>\n  shows the process's output and gives it the keys, as if started in the foreground\n",
     .shell = true,
     .entry = main,

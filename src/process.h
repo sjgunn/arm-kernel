@@ -57,6 +57,9 @@ bool process_exit_code(uint32_t id, int *code);
 void process_help(void);
 bool process_describe(const char *name);
 bool process_known(const char *name);
+bool process_shell(const char *name);
+// Registered command names in display order; NULL after the last one.
+const char *process_name_at(unsigned index);
 // Invoke a registered process entry in the caller's process, without creating
 // another PID. Used by watch; shell entries retain shell context.
 bool process_invoke(const char *name, int argc, char **argv, int *result);
@@ -124,12 +127,11 @@ extern const struct process app_top;
 //extern const struct process process_blink;
 extern const struct process app_reboot;
 extern const struct process app_usbboot;
-//extern const struct process process_thread;
-extern const struct process app_bench;
-extern const struct process app_heap;
+extern const struct process app_thread;
 extern const struct process app_dmesg;
 extern const struct process app_test;
 extern const struct process app_shared;
+extern const struct process app_startup;
 extern const struct process app_watch;
 
 #endif

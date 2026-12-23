@@ -11,3 +11,6 @@ SECTIONS
 }
 
 INSERT AFTER .text;
+
+ASSERT(__flash_binary_end <= ORIGIN(FLASH) + LENGTH(FLASH) - 8192,
+       "firmware overlaps the reserved startup flash sectors")

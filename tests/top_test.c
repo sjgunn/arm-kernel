@@ -220,6 +220,13 @@ static const char *line_start(const char *text, const char *position)
     return position;
 }
 
+static bool line_has(const char *line, const char *text)
+{
+    const char *match = strstr(line, text);
+    const char *end = strchr(line, '\n');
+    return match && (!end || match < end);
+}
+
 static void sample(struct task_table *table)
 {
     table->count = kernel_thread_info(table->info, KERNEL_MAX_THREAD_INFO);
@@ -272,7 +279,7 @@ int main(void)
     assert(strstr(output, "Kernel: Fixed 51000, Scratch 8192, Arenas 0"));
     assert(visible_width(line_start(output, strstr(output, "Kernel:"))) == 128);
     assert(strstr(output, "PID") && strstr(output, "WAIT ") && !strstr(output, "CPU WAIT%") && strstr(output, "counter\x1b[2m 250"));
-    assert(strstr(output, "\x1b[36m│\x1b[0m WAIT \x1b[36m│"));
+    assert(strstr(output, "│ WAIT │"));
     const char *worker_row = strstr(output, "worker");
     const char *worker_line = line_start(output, worker_row);
     const char *wait = strstr(worker_line, "   7% ");
@@ -414,6 +421,75 @@ int main(void)
     worker_row = strstr(output, "worker");
     worker_line = line_start(output, worker_row);
     assert(strstr(worker_line, " 10%") && strstr(worker_line, " 1 "));
+
+    reset();
+    worker_command = NULL;
+    struct task_table tree = {0};
+    tree.count = 7;
+    tree.info[0] = (struct thread_info){.id = 103, .process_id = 100, .parent_id = 102, .name = "grand", .core = -1};
+    tree.info[1] = (struct thread_info){.id = 102, .process_id = 100, .parent_id = 100, .name = "child", .core = -1};
+    tree.info[2] = (struct thread_info){.id = 104, .process_id = 100, .parent_id = 100, .name = "sibling", .core = -1};
+    tree.info[3] = (struct thread_info){.id = 100, .process_id = 100, .name = "root", .core = -1};
+    tree.info[4] = (struct thread_info){.id = 200, .process_id = 200, .name = "other", .core = -1};
+    tree.info[5] = (struct thread_info){.id = 105, .process_id = 100, .parent_id = 999, .name = "orphan", .core = -1};
+    tree.info[6] = (struct thread_info){.id = 300, .name = "idle2", .idle = true, .core = -1};
+    render(&tree);
+    const char *root = strstr(output, "root");
+    const char *child = strstr(output, "child");
+    const char *grand = strstr(output, "grand");
+    const char *sibling = strstr(output, "sibling");
+    const char *orphan = strstr(output, "orphan");
+    const char *other = strstr(output, "other");
+    const char *last_idle = strstr(output, "idle2");
+    assert(root && child && grand && sibling && orphan && other && last_idle);
+    assert(root < child && child < grand && grand < sibling && sibling < orphan && orphan < other && other < last_idle);
+    assert(line_has(line_start(output, child), "├─ ") && line_has(line_start(output, child), "child"));
+    assert(line_has(line_start(output, grand), "│  └─ ") && line_has(line_start(output, grand), "grand"));
+    assert(line_has(line_start(output, sibling), "├─ ") && line_has(line_start(output, sibling), "sibling"));
+    assert(line_has(line_start(output, orphan), "└─ ") && line_has(line_start(output, orphan), "orphan"));
+    assert(!line_has(line_start(output, root), "├─ ") && !line_has(line_start(output, root), "└─ "));
+    assert(visible_width(line_start(output, child)) == 128);
+    assert(visible_width(line_start(output, grand)) == 128);
+    assert(visible_width(line_start(output, orphan)) == 128);
+
+    reset();
+    worker_command = "worker --mode=very-long-argument-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    tree.info[0] = (struct thread_info){.id = 6, .process_id = 100, .parent_id = 100, .name = "worker", .core = -1};
+    tree.info[1] = (struct thread_info){.id = 100, .process_id = 100, .name = "root", .core = -1};
+    tree.count = 2;
+    render(&tree);
+    worker = strstr(output, "worker");
+    assert(worker && strstr(line_start(output, worker), "└─ "));
+    assert(strstr(worker, "...") && !strstr(worker, worker_command));
+    assert(visible_width(line_start(output, worker)) == 128);
+
+    reset();
+    worker_command = NULL;
+    tree.count = 10;
+    for (unsigned i = 0; i < tree.count; i++)
+    {
+        tree.info[i] = (struct thread_info){.id = 1000 + i, .process_id = 1000, .parent_id = i ? 1000 + i - 1 : 0, .name = "deep", .core = -1};
+    }
+
+    build_tree(&tree);
+    char prefix[COMMAND_WIDTH + 1];
+    assert(tree_prefix(&tree, 9, prefix) == 13);
+    assert(strncmp(prefix, "... ", 4) == 0 && strstr(prefix, "└─ "));
+    render(&tree);
+    const char *deep = strstr(output, "deep");
+    assert(deep);
+    for (unsigned i = 0; i < tree.count; i++)
+    {
+        assert(deep && visible_width(line_start(output, deep)) == 128);
+        deep = strstr(deep + 4, "deep");
+    }
+
+    tree.count = 2;
+    tree.info[0] = (struct thread_info){.id = 1, .parent_id = 2, .name = "cycleA", .core = -1};
+    tree.info[1] = (struct thread_info){.id = 2, .parent_id = 1, .name = "cycleB", .core = -1};
+    build_tree(&tree);
+    assert(tree.order[0] == 0 && tree.order[1] == 1);
+    assert(tree.parent[0] == 2 && tree.parent[1] == 0);
 
     puts("top tests passed");
     return 0;

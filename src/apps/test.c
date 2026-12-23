@@ -139,7 +139,7 @@ static int main(int argc, char **argv)
 
 const struct process app_test = {
     .name = "test",
-    .help = "Internal testing use; 3/publish tests shared values",
+    .help = "Internal CPU/Kernel testing use; 3/publish tests shared values",
     .usage = "usage: test <0|1|2|3|publish>\n",
     .entry = main,
 };

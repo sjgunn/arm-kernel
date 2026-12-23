@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -33,11 +34,15 @@ static int foreground_keys;
 static int last_foreground_key;
 static const char *pending_output;
 static unsigned lock_failures;
+static unsigned startup_inits, startup_runs;
+static bool stop_console, locked;
+static jmp_buf console_stop;
 
 void kernel_mutex_lock(struct kernel_mutex *m)
 {
     assert(!m->owner);
     m->owner = (struct thread *)1;
+    locked = true;
 }
 
 bool kernel_mutex_try_lock(struct kernel_mutex *m)
@@ -56,6 +61,7 @@ void kernel_mutex_unlock(struct kernel_mutex *m)
 {
     assert(m->owner);
     m->owner = NULL;
+    locked = false;
 }
 
 void thread_sleep(uint32_t ms)
@@ -70,6 +76,11 @@ void thread_yield(void)
 int getchar_timeout_us(uint32_t timeout_us)
 {
     (void)timeout_us;
+    if (stop_console)
+    {
+        longjmp(console_stop, 1);
+    }
+
     return -1;
 }
 
@@ -95,6 +106,19 @@ void kernel_console_drain(void)
         collect("%s", pending_output);
         pending_output = NULL;
     }
+}
+
+bool startup_init(void)
+{
+    assert(locked);
+    startup_inits++;
+    return true;
+}
+
+void startup_run(void)
+{
+    assert(locked && strstr(output, "multi console"));
+    startup_runs++;
 }
 
 // Stand-ins for the apps: `echo` is a shell app, `fg` starts a foreground app
@@ -243,6 +267,17 @@ int main(void)
     type("\r\n");
     assert(foreground_keys == 1 && last_foreground_key == '\r');
     foreground = false;
+
+    reset();
+    prompt_shown = false;
+    stop_console = true;
+    if (setjmp(console_stop) == 0)
+    {
+        console_thread(NULL);
+    }
+
+    assert(startup_inits == 1 && startup_runs == 1 && !locked);
+    assert(strstr(output, "multi console (type help)\n> "));
 
     puts("console tests passed");
     return 0;

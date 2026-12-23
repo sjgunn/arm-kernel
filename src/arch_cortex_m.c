@@ -17,6 +17,7 @@
 #include "kernel.h"
 #include "pico.h"
 #include "pico/bootrom.h"
+#include "pico/flash.h"
 #include "pico/multicore.h"
 #include "pico/unique_id.h"
 
@@ -403,6 +404,10 @@ __attribute__((noreturn)) static void start_this_core(void)
     __asm volatile("dsb\n isb" : : : "memory");
     fpu_init();
     mpu_init();
+    if (!flash_safe_execute_core_init())
+    {
+        panic("core %u: flash lockout could not start", arch_core());
+    }
 
     start_tick();
 

@@ -165,6 +165,19 @@ static void entry(void *arg)
     (void)arg;
 }
 
+static struct thread *thread_by_id(uint32_t id)
+{
+    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    {
+        if (threads[i].id == id)
+        {
+            return &threads[i];
+        }
+    }
+
+    return NULL;
+}
+
 int main(void)
 {
     size_t shared_size = 0;
@@ -338,22 +351,22 @@ int main(void)
     assert(shared_publish_result("value", &value, sizeof value - 1) == SHARED_TYPE_MISMATCH);
     assert(!shared_publish("missing", can, sizeof can));
     uint8_t buffer[SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE] __attribute__((aligned(8)));
-    struct shared_memory_value *entry = (struct shared_memory_value *)buffer;
-    assert(shared_read("can.rx", entry, sizeof buffer));
-    assert(strcmp(entry->key, "can.rx") == 0 && entry->len == 8 && entry->max_len == 8);
-    assert(entry->index == 0 && entry->count == 1 && entry->timestamp == 123000);
-    assert(memcmp(entry->value, can, sizeof can) == 0);
-    assert(shared_read_result("can.rx", entry, SHARED_VALUE_HEADER_SIZE) == SHARED_TOO_SMALL);
-    assert(shared_snapshot(1, entry, sizeof buffer) && strcmp(entry->key, "value") == 0);
-    assert(memcmp(entry->value, &value, sizeof value) == 0 && entry->index == 1 && entry->count == 1);
-    assert(!shared_snapshot(2, entry, sizeof buffer));
+    struct shared_memory_value *shared_entry = (struct shared_memory_value *)buffer;
+    assert(shared_read("can.rx", shared_entry, sizeof buffer));
+    assert(strcmp(shared_entry->key, "can.rx") == 0 && shared_entry->len == 8 && shared_entry->max_len == 8);
+    assert(shared_entry->index == 0 && shared_entry->count == 1 && shared_entry->timestamp == 123000);
+    assert(memcmp(shared_entry->value, can, sizeof can) == 0);
+    assert(shared_read_result("can.rx", shared_entry, SHARED_VALUE_HEADER_SIZE) == SHARED_TOO_SMALL);
+    assert(shared_snapshot(1, shared_entry, sizeof buffer) && strcmp(shared_entry->key, "value") == 0);
+    assert(memcmp(shared_entry->value, &value, sizeof value) == 0 && shared_entry->index == 1 && shared_entry->count == 1);
+    assert(!shared_snapshot(2, shared_entry, sizeof buffer));
     struct shared_pool_info shared_info;
     assert(shared_info_result(&shared_info) == SHARED_OK);
     assert(shared_info.capacity == SHARED_POOL_SIZE && shared_info.count == 2);
     assert(shared_info.now_us == 123000);
     assert(shared_info.used == 2 * SHARED_VALUE_HEADER_SIZE + 8 + 4);
     assert(shared_publish("can.rx", can, sizeof can));
-    assert(shared_read("can.rx", entry, sizeof buffer) && entry->index == 0 && entry->count == 2);
+    assert(shared_read("can.rx", shared_entry, sizeof buffer) && shared_entry->index == 0 && shared_entry->count == 2);
 
     char key[SHARED_KEY_SIZE];
     for (unsigned i = 0; i < SHARED_POOL_SIZE; i++)
@@ -369,5 +382,56 @@ int main(void)
     }
 
     assert(shared_register_result("full", SHARED_TYPE_BYTES, SHARED_VALUE_MAX_SIZE) == SHARED_FULL);
+
+    uint32_t parent = process_create_sized("parent", entry, NULL, 256);
+    assert(parent);
+    struct thread *owner = thread_by_id(parent);
+    assert(owner);
+    kernel_current[0] = owner;
+    owner->on_core = true;
+    void *argument = kernel_malloc(32);
+    assert(argument);
+    uint32_t child = thread_spawn("child", entry, argument, 256);
+    assert(child && child != parent);
+    struct thread *worker = thread_by_id(child);
+    assert(worker);
+    assert(worker->process_id == parent && !worker->process_owner);
+    assert(worker->arena == owner->arena && worker->heap_start == owner->heap_start);
+    assert(worker->stack_limit && worker->stack_limit != owner->stack_limit);
+    assert(process_writable(worker, (uintptr_t)argument, 32));
+    kernel_heap_info(&heap);
+    assert(heap.thread_stack_bytes == 256);
+
+    kernel_current[0] = worker;
+    worker->on_core = true;
+    assert(process_current_id() == parent && thread_current_id() == child);
+    void *child_allocation = kernel_malloc(16);
+    assert(child_allocation && owner->heap_bytes == 48);
+    kernel_free(child_allocation);
+    assert(owner->heap_bytes == 32);
+    assert(process_cancel(parent) && worker->cancel_requested && process_cancelled());
+
+    worker->on_core = false;
+    assert(process_kill(child));
+    kernel_current[0] = owner;
+    kernel_heap_info(&heap);
+    assert(!worker->thread_stack_allocation && heap.thread_stack_bytes == 0);
+    owner->cancel_requested = false;
+    uint32_t second_child = thread_spawn("child2", entry, argument, 256);
+    assert(second_child);
+    struct thread *second_worker = thread_by_id(second_child);
+    assert(second_worker);
+    second_worker->on_core = true;
+    kernel_current[0] = second_worker;
+    owner->on_core = false;
+    assert(process_kill(parent));
+    assert(second_worker->state == THREAD_EXITING);
+    kernel_current[0] = NULL;
+    kernel_heap_info(&heap);
+    assert(owner->arena_owned);
+    second_worker->on_core = false;
+    second_worker->state = THREAD_UNUSED;
+    kernel_heap_info(&heap);
+    assert(!owner->arena_owned);
     puts("arena tests passed");
 }

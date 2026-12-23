@@ -76,6 +76,8 @@ enum kernel_syscall
     KERNEL_SYSCALL_SHARED_INFO,
     KERNEL_SYSCALL_STORAGE_GET,
     KERNEL_SYSCALL_STORAGE_SET,
+    KERNEL_SYSCALL_THREAD_CURRENT_ID,
+    KERNEL_SYSCALL_THREAD_SPAWN,
 };
 
 // ---- Provided by the arch layer, called by the kernel ----

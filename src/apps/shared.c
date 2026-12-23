@@ -1,13 +1,14 @@
 #include "../process.h"
+#include "format.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define TABLE_WIDTH 128
-#define INDEX_WIDTH 3
+#define INDEX_WIDTH 5
 #define KEY_WIDTH 25
-#define TYPE_WIDTH 8
+#define TYPE_WIDTH 6
 #define LENGTH_WIDTH 7
 #define COUNT_WIDTH 8
 #define TIME_WIDTH 10
@@ -27,31 +28,6 @@ static uint64_t little_endian(const uint8_t *value, size_t length)
     }
 
     return result;
-}
-
-static void fit_text(char *out, size_t size, const char *text)
-{
-    if (size < 4)
-    {
-        if (size)
-        {
-            out[0] = '\0';
-        }
-
-        return;
-    }
-
-    size_t length = strlen(text);
-    if (length < size)
-    {
-        memcpy(out, text, length + 1);
-    }
-
-    else
-    {
-        memcpy(out, text, size - 4);
-        memcpy(out + size - 4, "...", 4);
-    }
 }
 
 static void format_value(const struct shared_memory_value *entry, char *out, size_t size)
@@ -206,8 +182,9 @@ static int main(int argc, char **argv)
     process_print(FRAME "╔══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗\n");
     snprintf(title, sizeof title, "Shared: %lu entries, %lu/%lu bytes", (unsigned long)info.count, (unsigned long)info.used, (unsigned long)info.capacity);
     process_printf(FRAME "║ " RESET "%s%*s" FRAME "║\n", title, 128 - (int)strlen(title) - 3, "");
-    process_print(FRAME "╠═════╤═══════════════════════════╤══════════╤═════════╤══════════╤════════════╤═══════════════════════════════════════════════╣\n");
-    process_print(FRAME "║ IDX │ KEY                       │ TYPE     │ LEN/MAX │ COUNT    │ AGO        │ VALUE / HEX                                   ║\n");
+    process_print(FRAME "╠═══════╤═══════════════════════════╤════════╤═════════╤══════════╤════════════╤═══════════════════════════════════════════════╣\n");
+    process_print(FRAME "║ INDEX │ KEY                       │ TYPE   │ LEN/MAX │ COUNT    │ AGE (sec)  │ VALUE / HEX                                   ║\n");
+    process_print(FRAME "╟───────┼───────────────────────────┼────────┼─────────┼──────────┼────────────┼───────────────────────────────────────────────╢" RESET "\n");
 
     for (uint32_t i = 0; i < info.count; i++)
     {
@@ -253,13 +230,13 @@ static int main(int argc, char **argv)
         }
     }
 
-    process_print(FRAME "╚═════╧═══════════════════════════╧══════════╧═════════╧══════════╧════════════╧═══════════════════════════════════════════════╝" RESET "\n");
+    process_print(FRAME "╚═══════╧═══════════════════════════╧════════╧═════════╧══════════╧════════════╧═══════════════════════════════════════════════╝" RESET "\n");
     return EXIT_SUCCESS;
 }
 
 const struct process app_shared = {
     .name = "shared",
-    .help = "frame table of shared values",
+    .help = "Shows the contents of the shared memory and its values",
     .usage = "usage: shared\n",
     .entry = main,
 };

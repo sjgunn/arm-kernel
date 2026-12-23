@@ -65,7 +65,7 @@ static int main(int argc, char **argv)
 
 const struct process app_watch = {
     .name = "watch",
-    .help = "[-n ms] <process> [args]: repeat a process until Ctrl-C",
+    .help = "Runs a process periodically, outputting its console stream in a clear terminal",
     .usage = "usage: watch [-n milliseconds] <process> [args]\n",
     .entry = main,
 };

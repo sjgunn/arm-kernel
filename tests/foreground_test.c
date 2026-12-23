@@ -195,7 +195,7 @@ static int top_entry(int argc, char **argv)
     }
 }
 
-const struct process app_counter = {.name = "counter", .entry = talk};
+const struct process app_counter = {.name = "counter", .singleton = true, .entry = talk};
 const struct process app_top = {.name = "top", .entry = top_entry};
 static int shell_entry(int argc, char **argv)
 {
@@ -216,6 +216,15 @@ const struct process app_dmesg = {.name = "dmesg"};
 const struct process app_bench = {.name = "bench", .singleton = true};
 const struct process app_test = {.name = "test"};
 const struct process app_shared = {.name = "shared"};
+static int startup_entry(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return 0;
+}
+
+const struct process app_startup = {.name = "startup", .shell = true, .entry = startup_entry};
+const struct process app_thread = {.name = "thread"};
 static int invoked;
 
 static int invoke_entry(int argc, char **argv)
@@ -275,9 +284,20 @@ int main(void)
     process_format_args(3, arguments, formatted, sizeof formatted);
     assert(strcmp(formatted, "args on") == 0);
     assert(find_process("help") && find_process("top") && find_process("usbboot") && find_process("reboot") && find_process("dmesg") &&
-           find_process("run") && find_process("attach") && find_process("kill") && find_process("bench") && find_process("shared"));
-    assert(!find_process("blink") && find_process("counter"));
+           find_process("run") && find_process("attach") && find_process("kill") && find_process("startup") && find_process("shared") && find_process("thread"));
+    assert(!find_process("blink") && !find_process("bench") && find_process("counter"));
     assert(process_known("watch") && !process_known("missing"));
+    assert(process_shell("startup") && process_shell("help") && !process_shell("counter"));
+    assert(strcmp(process_name_at(0), "attach") == 0);
+    bool startup_listed = false;
+    unsigned name_count = 0;
+    while (process_name_at(name_count))
+    {
+        startup_listed |= strcmp(process_name_at(name_count), "startup") == 0;
+        name_count++;
+    }
+
+    assert(startup_listed && !process_name_at(name_count));
     // A foreground app is shown and gets the keys. Ctrl-C asks it to stop.
     uint32_t id = start("top", true);
     assert(strcmp(logged_category, "process") != 0);
@@ -395,13 +415,13 @@ int main(void)
     alive = false;
     console_lock();
     process_poll();
-    char *bench[] = {"bench"};
-    uint32_t first = process_launch("bench", 1, bench, false, true);
-    assert(first && !process_launch("bench", 1, bench, false, true));
-    assert(strstr(output, "bench: already running"));
+    char *counter[] = {"counter"};
+    uint32_t first = process_launch("counter", 1, counter, false, true);
+    assert(first && !process_launch("counter", 1, counter, false, true));
+    assert(strstr(output, "counter: already running"));
     alive = false;
     process_poll();
-    assert(process_launch("bench", 1, bench, false, true) > first);
+    assert(process_launch("counter", 1, counter, false, true) > first);
     console_unlock();
 
     memset(process_state(), 0, sizeof *process_state());

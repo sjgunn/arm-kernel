@@ -1,6 +1,12 @@
 #include "pico/stdlib.h"
 #include "console.h"
 #include "kernel.h"
+#include "process.h"
+
+#include <string.h>
+
+#define BOOT_APP_LINE_WIDTH 128
+#define BOOT_APP_TEXT_WIDTH (BOOT_APP_LINE_WIDTH - (sizeof("[4294967.295] console: ") - 1))
 
 static const char *get_watchdog_reason(const struct cpu_info *cpu)
 {
@@ -21,6 +27,64 @@ static const char *get_watchdog_reason(const struct cpu_info *cpu)
     case 3:
         return "timer+force";
     }
+}
+
+static void boot_apps(void)
+{
+    static const char prefix[] = "Applications; ";
+    char line[BOOT_APP_TEXT_WIDTH + 1];
+    size_t used = sizeof prefix - 1;
+    memcpy(line, prefix, used);
+    bool names = false;
+    for (unsigned i = 0;; i++)
+    {
+        const char *name = process_name_at(i);
+        if (!name)
+        {
+            break;
+        }
+
+        size_t length = strlen(name);
+        if (!length)
+        {
+            continue;
+        }
+
+        if (names && used + 2 + length >= sizeof line)
+        {
+            line[used] = '\0';
+            kernel_message("console", SEVERITY_NORMAL, "%s", line);
+            used = sizeof prefix - 1;
+            names = false;
+        }
+
+        if (names)
+        {
+            memcpy(line + used, ", ", 2);
+            used += 2;
+        }
+
+        if (length >= sizeof line - used)
+        {
+            length = sizeof line - used - 1;
+        }
+
+        memcpy(line + used, name, length);
+        used += length;
+        names = length != 0;
+    }
+
+    if (!names)
+    {
+        memcpy(line + used, "no apps", sizeof "no apps");
+    }
+
+    else
+    {
+        line[used] = '\0';
+    }
+
+    kernel_message("console", SEVERITY_NORMAL, "%s", line);
 }
 
 static void boot_messages(const struct cpu_info *cpu, const struct heap_info *heap)
@@ -45,10 +109,11 @@ static void boot_messages(const struct cpu_info *cpu, const struct heap_info *he
     kernel_message("scheduler", SEVERITY_NORMAL, "%u process slots; %u bytes default stack; %u ms tick", KERNEL_MAX_PROCESSES, KERNEL_STACK_SIZE, KERNEL_TICK_MS);
     kernel_message("protection", SEVERITY_NORMAL, "MPU: %u regions/core; flash + private stack/heap + fixed shared", cpu->mpu_regions);
     kernel_message("console", SEVERITY_NORMAL, "UART%u: GP%u TX, GP%u RX, %u 8N1; USB stdio %s", PICO_DEFAULT_UART, PICO_DEFAULT_UART_TX_PIN, PICO_DEFAULT_UART_RX_PIN, PICO_DEFAULT_UART_BAUD_RATE, usb_stdio);
-    kernel_message("console", SEVERITY_NORMAL, "Console service; help, top, usbboot, reboot, dmesg, kill, bench, run, attach, shared, watch");
     kernel_message("reset", SEVERITY_NORMAL, "Watchdog reason: 0x%02lx (%s)", (unsigned long)cpu->reset_reason, reason);
     kernel_message("reset", SEVERITY_NORMAL, "Scratch[0-3]: %08lx %08lx %08lx %08lx", (unsigned long)cpu->watchdog_scratch[0], (unsigned long)cpu->watchdog_scratch[1], (unsigned long)cpu->watchdog_scratch[2], (unsigned long)cpu->watchdog_scratch[3]);
     kernel_message("reset", SEVERITY_NORMAL, "Scratch[4-7]: %08lx %08lx %08lx %08lx (SDK reserved)", (unsigned long)cpu->watchdog_scratch[4], (unsigned long)cpu->watchdog_scratch[5], (unsigned long)cpu->watchdog_scratch[6], (unsigned long)cpu->watchdog_scratch[7]);
+
+    boot_apps();
 }
 
 int main(void)

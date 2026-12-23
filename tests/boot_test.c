@@ -21,6 +21,12 @@ static jmp_buf boot;
 static bool stdio_started;
 static bool heap_checked;
 static bool console_created;
+static const char *names[16] = {"alpha", "beta", NULL};
+
+const char *process_name_at(unsigned index)
+{
+    return index < sizeof names / sizeof names[0] ? names[index] : NULL;
+}
 
 void kernel_message(const char *category, enum severity severity, const char *format, ...)
 {
@@ -138,7 +144,6 @@ int main(void)
 #else
     assert(strcmp(text("console", 0), "UART0: GP0 TX, GP1 RX, 1000000 8N1; USB stdio disabled") == 0);
 #endif
-    assert(strcmp(text("console", 1), "Console service; help, top, usbboot, reboot, dmesg, kill, bench, run, attach, shared, watch") == 0);
 #else
 #if defined(LIB_PICO_STDIO_USB) && LIB_PICO_STDIO_USB
     assert(strcmp(text("console", 0), "UART0: GP0 TX, GP1 RX, 115200 8N1; USB stdio enabled") == 0);
@@ -146,6 +151,7 @@ int main(void)
     assert(strcmp(text("console", 0), "UART0: GP0 TX, GP1 RX, 115200 8N1; USB stdio disabled") == 0);
 #endif
 #endif
+    assert(strcmp(text("console", 1), "Applications; alpha, beta") == 0);
     assert(strcmp(text("reset", 0), "Watchdog reason: 0x00 (none)") == 0);
     assert(strcmp(text("reset", 1), "Scratch[0-3]: 01234567 89abcdef ffffffff 00000000") == 0);
     assert(strcmp(text("reset", 2), "Scratch[4-7]: 00000001 00000002 00000003 00000004 (SDK reserved)") == 0);
@@ -185,6 +191,51 @@ int main(void)
     }
 
     assert(stdio_started && heap_checked && console_created && count == 16);
+
+    static const char *long_names[] = {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccc",
+        "dddddddddddddddddddddddddddddd", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeee", NULL,
+    };
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+    {
+        names[i] = NULL;
+    }
+
+    count = 0;
+    boot_apps();
+    assert(count == 1 && strcmp(text("console", 0), "Applications; no apps") == 0);
+
+    for (unsigned i = 0; i < sizeof long_names / sizeof long_names[0] && i < sizeof names / sizeof names[0]; i++)
+    {
+        names[i] = long_names[i];
+    }
+
+    count = 0;
+    boot_apps();
+    assert(count == 3);
+    assert(strstr(text("console", 0), long_names[0]) && strstr(text("console", 0), long_names[1]));
+    assert(strstr(text("console", 1), long_names[2]) && strstr(text("console", 1), long_names[3]));
+    assert(strstr(text("console", 2), long_names[4]));
+    for (unsigned i = 0; i < count; i++)
+    {
+        assert(strlen("[4294967.295] console: ") + strlen(text("console", i)) <= BOOT_APP_LINE_WIDTH);
+    }
+
+    static const char *current_names[] = {
+        "attach", "counter", "dmesg", "help", "kill", "reboot", "run", "shared",
+        "startup", "test", "thread", "top", "usbboot", "watch", NULL,
+    };
+    for (unsigned i = 0; i < sizeof current_names / sizeof current_names[0]; i++)
+    {
+        names[i] = current_names[i];
+    }
+
+    count = 0;
+    boot_apps();
+    assert(count == 2);
+    assert(strcmp(text("console", 0), "Applications; attach, counter, dmesg, help, kill, reboot, run, shared, startup, test, thread, top") == 0);
+    assert(strcmp(text("console", 1), "Applications; usbboot, watch") == 0);
+    assert(strlen("[4294967.295] console: ") + strlen(text("console", 0)) <= BOOT_APP_LINE_WIDTH);
 
     puts("boot tests passed");
     return 0;

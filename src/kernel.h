@@ -63,6 +63,8 @@ struct kernel_load
 struct process_info
 {
     uint32_t id; // unique to this thread: a later thread never gets the same one
+    uint32_t process_id; // owning process; equal to id for its initial thread
+    uint32_t parent_id; // thread that spawned it; zero for initial threads and idle threads
     const char *name;
     char name_storage[KERNEL_PROCESS_NAME_SIZE];
     process_state_t state;
@@ -123,6 +125,10 @@ struct thread
     uint32_t ready_since; // arch_micros() when it last became ready and not on a core
     uint32_t heap_bytes; // memory it holds from kernel_malloc()
     void *storage; // process-owned state retained across repeated invocations
+    uint32_t process_id; // owner process ID; equal to id for the initial thread
+    uint32_t parent_id; // thread that spawned it; zero for initial threads and idle threads
+    bool process_owner;
+    void *thread_stack_allocation;
 };
 
 // A mutex guards data that more than one thread uses: a thread locks it,
@@ -173,6 +179,7 @@ struct heap_info
     uint32_t size; // maximum arena capacity, not reserved at boot
     uint32_t used; // in use: what threads hold from kernel_malloc(), plus thread stacks
     uint32_t stacks; // how much of `used` is thread stacks
+    uint32_t thread_stack_bytes; // nested thread stacks allocated outside process arenas
     uint32_t quarantined; // reserved for compatibility; process arenas are reusable
     uint32_t peak; // the highest `used` has ever been
     uint32_t dmesg_bytes; // fixed RAM reserved for the message ring, not part of `used`
@@ -261,7 +268,14 @@ bool process_kill(uint32_t id);
 // Request that a process exit at a safe point; it remains runnable to clean up.
 bool process_cancel(uint32_t id);
 bool process_cancelled(void);
+bool thread_cancelled(void);
 bool process_cancel_requested(uint32_t id);
+// Scheduler thread ID (different from the process ID for nested threads).
+uint32_t thread_current_id(void);
+// Create a thread in the caller's process. It shares the process heap and
+// receives its own stack; the caller is its parent thread. Returns 0 if no
+// scheduler slot or stack memory is free.
+uint32_t thread_spawn(const char *name, thread_entry_t entry, void *arg, size_t stack_size);
 // Per-process storage for repeated invocations such as watch top.
 void *process_storage(void);
 void process_set_storage(void *storage);
@@ -278,10 +292,8 @@ struct thread *thread_create_sized(const char *name, thread_entry_t entry, void 
 #define thread_exit process_exit
 #define thread_kill process_kill
 #define thread_cancel process_cancel
-#define thread_cancelled process_cancelled
 #define thread_cancel_requested process_cancel_requested
 #define thread_exists process_exists
-#define thread_current_id process_current_id
 #define thread_is_idle kernel_is_idle
 #define thread_state_name process_state_name
 #define KERNEL_MAX_THREAD_INFO KERNEL_MAX_PROCESS_INFO

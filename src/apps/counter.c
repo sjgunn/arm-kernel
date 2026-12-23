@@ -1,92 +1,41 @@
-#include "../process.h"
-
 #include <string.h>
+#include <stdlib.h>
+#include "stdio.h"
+#include "../process.h"
 
 static int main(int argc, char **argv)
 {
-    uint32_t period = 1000, limit = 0;
-
-    if (argc > 3 || (argc > 1 && (!process_parse_int(argv[1], &period) || !period || period > 60000)) || (argc > 2 && !process_parse_int(argv[2], &limit)))
+    uint32_t period = 1000;
+    if (argc > 1)
     {
-        process_printf("usage: counter [period_ms 1-60000] [count; 0=forever]\n");
-        return 0;
+        process_parse_int(argv[1], &period);
     }
 
-    uint32_t n = 0, elapsed = 0;
-    bool paused = false;
-    for (;;)
+    uint32_t count = 0;
+
+    uint32_t pid = process_id();
+    char key[25];
+    snprintf(key, sizeof key, "counter_pid:%lu", pid);
+
+    if (shared_register_result(key, SHARED_TYPE_U32, sizeof count) != SHARED_OK)
     {
-        if (process_cancelled())
-        {
-            return 0;
-        }
-
-        int ch;
-        while ((ch = process_getchar()) != -1)
-        {
-            if (ch == -2)
-            {
-                process_print(app_counter.usage);
-            }
-
-            else if (ch == 'p')
-            {
-                paused = !paused;
-            }
-
-            else if (ch == 'r')
-            {
-                n = 0;
-                elapsed = 0;
-                process_print("counter reset\n");
-            }
-        }
-
-        if (paused)
-        {
-            process_sleep(10);
-            continue;
-        }
-
-        if (!elapsed)
-        {
-            process_printf("counter %lu\n", ++n);
-            if (limit && n == limit)
-            {
-                break;
-            }
-        }
-
-        uint32_t wait = period - elapsed;
-        if (wait > 10)
-        {
-            wait = 10;
-        }
-
-        process_sleep(wait);
-        elapsed += wait;
-        if (elapsed == period)
-        {
-            elapsed = 0;
-        }
+        process_printf("Shared counter registration failed\n");
+        return EXIT_FAILURE;
     }
 
-    return 0;
-}
-
-static void cleanup(void)
-{
-    if (process_cancelled())
+    while (!process_cancelled())
     {
-        process_print("counter stopped\n");
+        process_printf("counter %lu\n", ++count);
+        shared_publish_result(key, &count, sizeof count);
+        process_sleep(period);
     }
+
+    return EXIT_SUCCESS;
 }
 
 const struct process app_counter = {
     .name = "counter",
-    .help = "[period_ms] [count]: count; p pauses, r resets",
-    .usage = "usage: counter [period_ms 1-60000] [count; 0=forever]\n  default: 1000 ms, forever; p pauses/resumes, r resets\n",
+    .help = "Counts periodically based on the specified period in milliseconds, saving the count in shared memory",
+    .usage = "usage: counter [period_ms]\n",
     .stack_size = 1024,
-    .entry = main,
-    .cleanup = cleanup,
-};
+    .entry = main};

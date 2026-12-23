@@ -7,6 +7,9 @@
 #define CONSOLE_LINE_SIZE 80 // the most characters in one command line
 #define CONSOLE_MAX_ARGS 8 // the most words in one, the process's name included
 
+#include <stdbool.h>
+#include <stdint.h>
+
 // The trusted console service. Started at boot; it ignores arg.
 //
 // It shows a prompt and lets the user type a line and correct it. On Enter
@@ -29,5 +32,6 @@ void console_lock(void);
 void console_unlock(void);
 void console_write(const char *text);
 void console_printf(const char *format, ...);
+bool parse_int(const char *text, uint32_t *id);
 
 #endif

@@ -4,8 +4,9 @@
 
 static int main(int argc, char **argv)
 {
-    uint32_t id;
-    bool force = argc == 3 && strcmp(argv[1], "-9") == 0;
+    uint32_t id = 0;
+
+    bool force = argc == 3 && strcmp(argv[1], "-f") == 0;
     if ((argc != 2 && !force) || !process_parse_int(argv[force ? 2 : 1], &id))
     {
         process_printf(app_kill.usage);
@@ -41,8 +42,8 @@ static int main(int argc, char **argv)
 
 const struct process app_kill = {
     .name = "kill",
-    .help = "[-9] <pid>: request a stop; -9 forces it",
-    .usage = "usage: kill [-9] <pid>\n",
+    .help = "Requests a process to be stopped; -f forces it to close",
+    .usage = "usage: kill [-f] <pid>\n",
     .shell = true,
     .entry = main,
 };

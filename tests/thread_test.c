@@ -8,78 +8,43 @@
 #undef main
 
 static uint32_t now;
-static bool auto_tick;
-static bool alive[100];
-static unsigned max_workers = KERNEL_MAX_THREADS;
-static unsigned created;
-static bool cancelled;
-static bool worker_cancelled;
-static char output[512];
-static size_t output_size;
+static bool cancelled, worker_cancelled;
+static unsigned worker_checks, stop_after_checks, tick_calls;
+static bool end_after_tick;
+static unsigned created, limit = 50;
+static bool alive[64];
+static char output[1024];
+static size_t used;
+static uint8_t memory[4096] __attribute__((aligned(8)));
+static struct worker *workers[50];
+static uint32_t initial_counts[50];
+static float initial_f_counts[50];
 
-void kernel_mutex_lock(struct kernel_mutex *mutex)
+void *kernel_malloc(size_t size)
 {
-    assert(!mutex->owner);
-    mutex->owner = (struct thread *)1;
+    assert(size <= sizeof memory);
+    return memory;
 }
 
-void kernel_mutex_unlock(struct kernel_mutex *mutex)
+void kernel_free(void *allocation)
 {
-    assert(mutex->owner);
-    mutex->owner = NULL;
+    assert(allocation == memory);
 }
 
 uint32_t kernel_ticks(void)
 {
-    if (auto_tick)
+    tick_calls++;
+    if (end_after_tick)
     {
-        now++;
+        now += THREAD_TEST_DURATION_MS / KERNEL_TICK_MS;
     }
 
     return now;
 }
 
-uint32_t thread_current_id(void)
+uint32_t process_current_id(void)
 {
     return 1;
-}
-
-bool thread_exists(uint32_t id)
-{
-    return id < 100 && alive[id];
-}
-
-bool thread_create_sized_id_reserve(const char *name, thread_entry_t entry, void *arg, size_t size, uint32_t *id, unsigned reserve)
-{
-    assert(strcmp(name, "load00") == 0 || strncmp(name, "load", 4) == 0);
-    assert(entry && arg && size == WORKER_STACK);
-    assert(!run.ready);
-    assert(reserve == 1);
-    if (created + reserve >= max_workers)
-    {
-        return false;
-    }
-
-    *id = 10 + created++;
-    alive[*id] = true;
-    return true;
-}
-
-void thread_sleep(uint32_t ms)
-{
-    now += ms / KERNEL_TICK_MS;
-    if (run.stop)
-    {
-        for (unsigned i = 0; i < run.count; i++)
-        {
-            alive[run.workers[i].id] = false;
-        }
-    }
-}
-
-void thread_yield(void)
-{
-    thread_sleep(KERNEL_TICK_MS);
 }
 
 bool process_cancelled(void)
@@ -89,129 +54,181 @@ bool process_cancelled(void)
 
 bool thread_cancelled(void)
 {
-    return cancelled || worker_cancelled;
+    worker_checks++;
+    return worker_cancelled || (stop_after_checks && worker_checks > stop_after_checks);
 }
 
-void process_sleep(uint32_t ms)
+bool thread_exists(uint32_t id)
 {
-    thread_sleep(ms);
+    return id < 64 && alive[id];
+}
+
+uint32_t thread_spawn(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
+{
+    assert(strncmp(name, "load", 4) == 0 && entry && arg && stack_size == WORKER_STACK && stack_size >= 512);
+    if (created >= limit)
+    {
+        return 0;
+    }
+
+    workers[created] = arg;
+    workers[created]->counter = initial_counts[created];
+    workers[created]->f_counter = initial_f_counts[created];
+    uint32_t id = 10 + created++;
+    alive[id] = true;
+    return id;
+}
+
+bool thread_cancel(uint32_t id)
+{
+    bool existed = thread_exists(id);
+    alive[id] = false;
+    return existed;
+}
+
+void thread_sleep(uint32_t ms)
+{
+    now += ms / KERNEL_TICK_MS;
+}
+
+bool process_parse_int(const char *text, uint32_t *value)
+{
+    if (!text || !*text)
+    {
+        return false;
+    }
+
+    uint32_t parsed = 0;
+    for (; *text; text++)
+    {
+        if (*text < '0' || *text > '9')
+        {
+            return false;
+        }
+
+        parsed = parsed * 10 + (uint32_t)(*text - '0');
+    }
+
+    if (!parsed)
+    {
+        return false;
+    }
+
+    *value = parsed;
+    return true;
+}
+
+void process_print(const char *text)
+{
+    size_t length = strlen(text);
+    assert(used + length < sizeof output);
+    memcpy(output + used, text, length);
+    used += length;
+    output[used] = '\0';
 }
 
 void process_printf(const char *format, ...)
 {
     va_list args;
     va_start(args, format);
-    int n = vsnprintf(output + output_size, sizeof output - output_size, format, args);
+    int length = vsnprintf(output + used, sizeof output - used, format, args);
     va_end(args);
-    assert(n > 0 && (size_t)n < sizeof output - output_size);
-    output_size += (size_t)n;
+    assert(length >= 0 && (size_t)length < sizeof output - used);
+    used += (size_t)length;
 }
 
 static void reset(void)
 {
-    memset(&run, 0, sizeof run);
+    now = 0;
+    cancelled = worker_cancelled = false;
+    worker_checks = stop_after_checks = tick_calls = 0;
+    end_after_tick = false;
+    created = 0;
+    limit = 50;
+    memset(initial_counts, 0, sizeof initial_counts);
+    memset(initial_f_counts, 0, sizeof initial_f_counts);
     memset(alive, 0, sizeof alive);
     alive[1] = true;
-    created = 0;
-    cancelled = false;
-    worker_cancelled = false;
-    now = 0;
-    auto_tick = false;
-    max_workers = KERNEL_MAX_THREADS;
     output[0] = '\0';
-    output_size = 0;
+    used = 0;
 }
 
 int main(void)
 {
     reset();
-    assert(thread_test_duty(0) == 0);
-    assert(thread_test_duty(100) == 0);
-    assert(thread_test_duty(1000) == 35);
-    assert(thread_test_duty(1250) == 47);
-    assert(thread_test_duty(2400) == 100);
-    assert(thread_test_duty(2500) == 100);
-    assert(thread_test_duty(2600) == 100);
-    assert(thread_test_duty(3750) == 53);
-    assert(thread_test_duty(4999) == 0);
-    assert(thread_test_duty(5000) == 0);
-    assert(thread_test_duty(7500) == 100);
-    assert(thread_test_duty(15000) == 0);
-    assert(thread_test_duty(20000) == 0);
-    assert(thread_test_offset(0, 0) == 0);
-    assert(thread_test_offset(0, 1) == 0);
-    assert(thread_test_offset(0, 5) == 0);
-    assert(thread_test_offset(1, 5) == 1000);
-    assert(thread_test_offset(2, 5) == 2000);
-    assert(thread_test_offset(4, 5) == 4000);
-    assert(thread_test_offset(1, 3) == 1700);
-    assert(thread_test_offset(2, 3) == 3300);
-    assert(thread_test_duty(thread_test_offset(0, 2)) == 0);
-    assert(thread_test_duty(thread_test_offset(1, 2)) == 100);
-
-    // The app retries until creation fails, keeps the console and itself out
-    // of the worker count, and stops the workers on graceful cancellation.
-    char *args[] = {"thread", "test"};
-    struct process_context context = {.argc = 2, .argv = args};
-    max_workers = 5;
-    process_thread.entry(context.argc, context.argv);
-    assert(created == 4 && strstr(output, "4 workers"));
-    assert(strstr(output, "done") && !run.active && run.count == 4);
-    assert(run.ready);
-    for (unsigned i = 0; i < run.count; i++)
-    {
-        assert(run.workers[i].index == i);
-        static const unsigned offsets[] = {0, 1300, 2500, 3800};
-        assert(thread_test_offset(i, run.count) == offsets[i]);
-    }
-
-    assert(now >= THREAD_TEST_DURATION_MS);
-    for (unsigned i = 0; i < run.count; i++)
-    {
-        assert(!alive[run.workers[i].id]);
-    }
+    char *args[] = {"thread", "-n", "3"};
+    assert(app_thread.entry(3, args) == EXIT_SUCCESS);
+    assert(created == 3 && strstr(output, "3 worker") && strstr(output, "counter 0"));
+    assert(strstr(output, "f_counter 0.0000"));
+    assert(!alive[10] && !alive[11] && !alive[12]);
 
     reset();
-    max_workers = 0;
-    process_thread.entry(context.argc, context.argv);
-    assert(created == 0 && strstr(output, "0 workers") && !run.active);
+    initial_counts[0] = 7;
+    initial_counts[1] = 11;
+    initial_counts[2] = 13;
+    initial_f_counts[0] = 1.25f;
+    initial_f_counts[1] = 2.5f;
+    initial_f_counts[2] = 3.75f;
+    assert(app_thread.entry(3, args) == EXIT_SUCCESS);
+    assert(strstr(output, "counter 31"));
+    assert(strstr(output, "f_counter 7.5000"));
 
     reset();
-    max_workers = 3;
-    cancelled = true;
-    process_thread.entry(context.argc, context.argv);
-    assert(created == 2 && strstr(output, "stopped") && !run.active);
-    assert(!alive[10] && !alive[11]);
+    initial_counts[0] = UINT32_MAX;
+    initial_counts[1] = 2;
+    assert(app_thread.entry(3, args) == EXIT_SUCCESS);
+    assert(strstr(output, "counter 4294967297"));
 
     reset();
-    max_workers = KERNEL_MAX_THREADS;
-    process_thread.entry(context.argc, context.argv);
-    assert(created == KERNEL_MAX_THREADS - 1);
-    assert(run.count == KERNEL_MAX_THREADS - 1);
-
-    // The actual worker exits at the 20-second boundary, not when its own
-    // duty window happens to finish.
-    reset();
-    run.active = true;
-    run.ready = true;
-    run.count = 1;
-    run.parent = 1;
-    run.start = 0;
-    now = 19999;
-    auto_tick = true;
-    worker(&run.workers[0]);
-    assert(now >= 20000);
+    limit = 0;
+    assert(app_thread.entry(1, args) == EXIT_FAILURE);
+    assert(strstr(output, "no workers"));
 
     reset();
-    run.active = true;
-    run.parent = 1;
-    run.ready = false;
-    now = 0;
-    auto_tick = true;
+    struct thread_test *test = (struct thread_test *)memory;
+    memset(test, 0, sizeof *test);
+    test->parent = 1;
+    test->start = 0;
+    struct worker context = {.test = test};
+    stop_after_checks = 2;
+    worker(&context);
+    assert(context.counter == 2 * WORKER_BATCH);
+    assert(context.f_counter > 0.20f && context.f_counter < 0.21f);
+    assert(worker_checks == 3 && tick_calls == 2);
+
+    reset();
+    struct worker second = {.test = test};
+    context.counter = 0;
+    context.f_counter = 0;
+    stop_after_checks = 1;
+    worker(&context);
+    worker_checks = 0;
+    worker(&second);
+    assert(context.counter == WORKER_BATCH && second.counter == WORKER_BATCH);
+    assert(context.f_counter > 0.10f && context.f_counter < 0.11f);
+    assert(second.f_counter == context.f_counter);
+
+    reset();
+    memset(test, 0, sizeof *test);
+    test->parent = 1;
+    context.counter = 0;
     worker_cancelled = true;
-    worker(&run.workers[0]);
-    assert(now == 0);
+    worker(&context);
+    assert(context.counter == 0 && tick_calls == 0);
 
-    puts("thread test passed");
-    return 0;
+    reset();
+    memset(test, 0, sizeof *test);
+    test->parent = 1;
+    alive[1] = false;
+    worker(&context);
+    assert(context.counter == 0 && tick_calls == 0);
+
+    reset();
+    memset(test, 0, sizeof *test);
+    test->parent = 1;
+    end_after_tick = true;
+    worker(&context);
+    assert(context.counter == WORKER_BATCH);
+    assert(worker_checks == 1 && tick_calls == 1);
+    puts("thread tests passed");
 }

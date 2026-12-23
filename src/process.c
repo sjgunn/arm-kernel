@@ -62,18 +62,19 @@ static struct process_registry *process_state(void)
 #define help_match (process_state()->help_match)
 
 static const struct process *const processes[] = {
+    &app_attach,
+    &app_counter,
+    &app_dmesg,
     &app_help,
+    &app_kill,
+    &app_reboot,
+    &app_run,
+    &app_shared,
+    &app_startup,
+    &app_test,
+    &app_thread,
     &app_top,
     &app_usbboot,
-    &app_reboot,
-    &app_dmesg,
-    &app_kill,
-    &app_bench,
-    &app_run,
-    &app_attach,
-    &app_test,
-    &app_counter,
-    &app_shared,
     &app_watch,
 };
 
@@ -155,6 +156,17 @@ bool process_known(const char *name)
     return process && process->entry;
 }
 
+bool process_shell(const char *name)
+{
+    const struct process *process = find_process(name);
+    return process && process->entry && process->shell;
+}
+
+const char *process_name_at(unsigned index)
+{
+    return index < sizeof processes / sizeof processes[0] ? processes[index]->name : NULL;
+}
+
 bool process_invoke(const char *name, int argc, char **argv, int *result)
 {
     const struct process *process = find_process(name);
@@ -197,17 +209,11 @@ bool process_invoke(const char *name, int argc, char **argv, int *result)
 
 void process_help(void)
 {
-    console_write("processes:\n");
+    console_write("Available processes:\n");
     for (size_t i = 0; i < sizeof processes / sizeof processes[0]; i++)
     {
-        size_t stack = processes[i]->stack_size ? processes[i]->stack_size : KERNEL_STACK_SIZE;
-        console_printf("  %-8s %s\n", processes[i]->name, processes[i]->help, (unsigned long)stack);
+        console_printf("  %-8s %s\n", processes[i]->name, processes[i]->help);
     }
-
-    console_write("Use <process> [args] in the foreground; Ctrl-C stops it.\n");
-    console_write("Use run <process> [args] in the background; attach <pid> brings it back.\n");
-    console_write("Use kill [-9] <pid> to request or force a stop.\n");
-    console_write("Use help <process> for details.\n");
 }
 
 bool process_describe(const char *name)
@@ -218,8 +224,7 @@ bool process_describe(const char *name)
         return false;
     }
 
-    size_t stack = process->stack_size ? process->stack_size : KERNEL_STACK_SIZE;
-    console_printf("%s: %s\n", process->name, process->help, (unsigned long)stack);
+    console_printf("%s: %s\n", process->name, process->help);
     if (process->usage)
     {
         console_write(process->usage);
@@ -305,11 +310,6 @@ bool process_parse_int(const char *text, uint32_t *id)
         }
 
         value = value * 10 + digit;
-    }
-
-    if (!value)
-    {
-        return false;
     }
 
     *id = value;

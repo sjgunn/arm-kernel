@@ -21,19 +21,21 @@ add_executable(multi
     src/switch_cortex_m33.S
     src/console.c
     src/process.c
+    src/startup.c
     src/apps/help.c
     src/apps/top.c
     src/apps/usbboot.c
     src/apps/reboot.c
     src/apps/dmesg.c
     src/apps/kill.c
-    src/apps/bench.c
     src/apps/counter.c
     src/apps/run.c
     src/apps/attach.c
     src/apps/test.c
     src/apps/shared.c
+    src/apps/startup.c
     src/apps/watch.c
+    src/apps/thread.c
 )
 
 # Process translation units use static main; the firmware main remains global.
@@ -45,6 +47,7 @@ target_compile_definitions(multi PRIVATE PICO_MALLOC_PANIC=0)
 # Release builds otherwise write a global lazy formatter pointer from every
 # snprintf/vsnprintf call, which is forbidden in unprivileged processes.
 target_compile_definitions(multi PRIVATE PICO_PRINTF_ALWAYS_INCLUDED=1)
+target_compile_definitions(multi PRIVATE PICO_FLASH_ASSERT_ON_UNSAFE=0)
 target_link_options(multi PRIVATE "LINKER:-T${CMAKE_CURRENT_SOURCE_DIR}/src/runtime.ld")
 pico_add_link_depend(multi "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime.ld")
 set(MULTI_ARENA_SIZE 8192 CACHE STRING "Bytes allocated per process (32-byte multiple, minimum 256)")
@@ -93,6 +96,8 @@ target_link_libraries(multi
     hardware_sync
     hardware_timer
     hardware_watchdog
+    hardware_flash
+    pico_flash
 )
 
 # UART and optional USB stdio serve the console and boot diagnostics.

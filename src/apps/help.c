@@ -31,7 +31,7 @@ static int main(int argc, char **argv)
 
 const struct process app_help = {
     .name = "help",
-    .help = "[process]: list the processes, or describe one",
+    .help = "Lists the available processes, or describes one",
     .usage = "usage: help [process]\n",
     .shell = true,
     .entry = main,

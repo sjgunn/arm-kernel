@@ -9,7 +9,7 @@ active commands are `help`, `top`, `usbboot`, `reboot`, `dmesg`, `kill`,
 blink) remain parked. `top` and `usbboot` run as unprivileged processes,
 while the console service is privileged so it can access stdio and shell hardware.
 The `v0.1` branch retains the previous console/process snapshot. The remaining
-console, processes and demo documentation below describes that parked snapshot,
+historical console and process documentation below describes that parked snapshot,
 not the current build.
 RP2040 references in that historical material are not current build support.
 
@@ -65,17 +65,15 @@ no `kernel.x` file.
 ## Build
 
 Needs the pico-sdk (with `PICO_SDK_PATH` set), `arm-none-eabi-gcc`, CMake and
-Ninja. The default board is `pico2`; use a separate build folder for each
+Make. The default board is `pico2`; use a separate build folder for each
 configuration:
 
 ```
 # Pico 2 (RP2350)
-cmake -S . -B build-pico2 -G Ninja -DPICO_BOARD=pico2
+cmake -S . -B build-pico2 -DPICO_BOARD=pico2
 cmake --build build-pico2
 ```
 
-The existing `build-pico2` folder uses Unix Makefiles; omit `-G Ninja` when
-reconfiguring that folder, or use a separate folder for a new generator.
 `-DMULTI_ARENA_SIZE=4096` changes the fixed arena allocated per process
 (default 8192 bytes; 32-byte multiple, minimum 256). There are 32 slots, so
 the default has a 256 KiB maximum arena capacity, but RAM is allocated only
@@ -103,7 +101,7 @@ The current console starts automatically and provides:
 ```
 help             list the active commands
 help top         describe top
-top              one process snapshot; use watch for live updates
+top              process/thread tree snapshot; use watch for live updates
 watch [-n ms] <process> [args] repeat a process; Ctrl-C stops it
 usbboot          enter BOOTSEL USB drive mode (no arguments)
 dmesg            show kernel messages, oldest first
@@ -115,6 +113,8 @@ kill [-9] <pid>  request a stop, or force it with -9
 test 0|1|2       deliberately fault a process: stack, illegal memory, divide by zero
 test 3|publish   register and publish shared values; oversized data is rejected
 shared           list shared values in a frame table
+thread [-n N]    run nested worker threads for 20 seconds
+startup          manage apps launched at boot
 ```
 
 `test 2` runs in an unprivileged process and should report a UsageFault with
@@ -131,10 +131,33 @@ registers `test.u32`, `test.string`, `test.float`, and `can.rx`, then publishes
 sample values. `shared` shows one framed row per value, including its pool
 index and update count.
 
+`thread -n N` runs up to N nested workers for 20 seconds (limited by available
+scheduler slots). Each worker maintains independent integer and floating-point
+counters and checks cancellation and elapsed time every 1024 increments; the
+parent sums the counters at the end. Workers use 512-byte stacks to leave room
+for the Cortex-M33 floating-point context.
+
+`startup` lists configured commands with their index and enabled status.
+Use `startup add counter 100`, `startup disable 0`, `startup enable 0`, or
+`startup delete 0`. Indices are zero-based and reused after deletion; new
+entries are enabled by default. Up to 16 commands are stored. Run `startup`
+directly in the console, not through `run` or `watch`; `startup` itself cannot
+be configured as a startup command.
+
+Startup configuration is stored in the final two 4 KiB flash sectors and
+survives reboot and ordinary firmware updates. Writes use alternating sectors
+and the SDK's two-core flash lockout: the other core is parked briefly while
+XIP is disabled. Enabled commands launch in index order when the console
+starts; normal apps run in the background, and shell commands run in the
+console. Each launch is recorded in `dmesg` with its arguments. An invalid
+command from an older firmware is skipped with a warning.
+
 The console reads UART0 at 1000000 baud, 8N1: GP0 is TX and GP1 is RX.
 USB stdio is enabled by default; use `-DMULTI_CONSOLE_USB=OFF` to disable it.
 Boot diagnostics report fixed RAM, arena capacity, shared RAM, MPU regions,
-and the trusted console service. The console service is privileged; `top`
+and the trusted console service with the active apps from the process registry.
+The app list wraps to keep each visible `dmesg` line within 128 columns.
+The console service is privileged; `top`
 and `usbboot` run unprivileged. `top` sends output through a kernel queue
 and stores its snapshot in its private heap.
 
@@ -142,8 +165,7 @@ The `v0.1` firmware starts the `console` and `blink` threads. The parked console
 1000000 baud, 8N1: GP0 is TX and GP1 is RX. Set your serial terminal to
 1000000 baud (1 Mbit/s); use `-DMULTI_CONSOLE_BAUD=115200` when configuring
 for a 115200-baud adapter. Connect a 3.3 V UART adapter (cross TX/RX and
-connect ground); a normal PC RS-232 voltage is not suitable. The `MULTI_DEMO` option has been
-removed; the parked demo has no active CMake target.
+connect ground); a normal PC RS-232 voltage is not suitable.
 
 ```
 help             list the processes
@@ -311,12 +333,7 @@ return normally; an optional `cleanup` hook in `struct process` runs when the
 entry returns. Use `kernel_semaphore_wait_cancelable()` or
 `kernel_mutex_lock_cancelable()` when a wait itself must be interruptible.
 
-The old demo was opt-in in the parked snapshot (`-DMULTI_DEMO=ON`).
-It added `monitor on|off`;
-automatic reports pause when you begin typing, and `monitor on` resumes them.
-The floating-point part of the commented demo is available independently as
-the parked `float` process. The console parser can be tested without a board
-using the parked sources:
+The console parser can be tested without a board:
 
 ```
 cc -std=c11 -Wall -Wextra -Werror -I tests/stubs tests/console_test.c -o /tmp/multi-console-test
@@ -344,6 +361,8 @@ cc -std=c11 -Wall -Wextra -Werror -I src tests/dmesg_test.c -o /tmp/multi-dmesg-
 /tmp/multi-dmesg-test
 cc -std=c11 -Wall -Wextra -Werror -I src tests/top_test.c -o /tmp/multi-top-test
 /tmp/multi-top-test
+cc -std=c11 -Wall -Wextra -Werror -I src tests/startup_test.c -o /tmp/multi-startup-test
+/tmp/multi-startup-test
 cc -std=c11 -Wall -Wextra -Werror -I tests/stubs -DARCH_THREAD_STACK_LIMIT_OFFSET=8 tests/scheduler_wait_test.c -o /tmp/multi-scheduler-wait-test
 /tmp/multi-scheduler-wait-test
 cc -std=c11 -Wall -Wextra -Werror -I tests/stubs -DARCH_THREAD_STACK_LIMIT_OFFSET=8 tests/privilege_test.c -o /tmp/multi-privilege-test
@@ -357,39 +376,7 @@ cc -std=c11 -Wall -Wextra -Werror -I tests/stubs -DARCH_THREAD_STACK_LIMIT_OFFSE
 Hold BOOTSEL while plugging the board in, then copy `multi.uf2` from that
 board's build folder onto the drive that appears.
 
-## Optional demo output
-
-This describes the parked snapshot, not a workload available in the current build.
-
-- `blink` started by default in the parked snapshot, independently of the demo, and changes the on-board LED every
-  250 ms. Each change is a hardware alarm signalling a semaphore and the
-  `blink` thread waking to act on it.
-- On the USB serial port (and UART0 on GP0/GP1, 1000000 baud by default), once a second:
-  a report line with each core's load. Use `top` for the live task table or
-  `threads` for a single snapshot; the optional demo no longer prints it.
-- Every 5 seconds `report` starts a round of five threads, which do their
-  work and end:
-  - two `count` threads each add 500000 to two shared counters, one guarded
-    by a mutex and one not;
-  - two `float` threads each check repeatedly that their float arithmetic
-    has not been disturbed by the other threads. On the RP2350 they also
-    check their floating-point registers; the RP2040 has none, does float
-    arithmetic in software, and so makes fewer checks;
-  - one `heap` thread takes eight 1000-byte blocks from the heap one at a
-    time, checks that nothing else has written to them, and gives them back.
-
-  When a round has finished, `report` prints the results.
-
-  ```
-  report: 7 s, core 0 100% busy, core 1 97% busy
-  report: 9 s, core 0 0% busy, core 1 1% busy
-    round 1: expected 1000000, with mutex 1000000, without mutex 996651
-    round 1: float checks failed: 0 of 1200
-    round 1: heap blocks damaged: 0 of 8
-  ```
-
-  All the figures are illustrative and will differ. On the RP2350 the float
-  line reads `0 of 40200`.
+## Task manager output
 
 The bars in `top`:
 
@@ -438,44 +425,16 @@ The table's columns:
   If the rows add up to less than the memory in use without the stacks, a
   thread has ended without freeing its memory.
 - **COMMAND:** what a process was started with, arguments included. Threads
-  that are not processes show their name. The command name is normal and its
-  arguments are dim. The 128-column table leaves 45 characters for this
-  field; longer lines end in `...`.
+  are shown beneath the thread that spawned them, including nested threads;
+  if that parent has ended, they appear under their owning process. The command
+  name is normal and its arguments are dim. The 128-column table leaves 49
+  characters for this field, including the tree; longer lines end in `...`.
 - **WAIT:** percentage of cumulative ready-queue wait divided by time since the thread
   was created. Sleeping and blocked time (including waiting for an interrupt)
   is not added to the wait, but it does count in the time since creation.
   A thread with no elapsed time shows `0%`; idle threads show `-`.
 - **idle0, idle1:** each core's idle thread. Their share is that core's
   spare capacity.
-
-What this shows:
-
-- **The mutex works:** the "with mutex" total equals the expected total
-  every round. The "without mutex" total is almost always lower, because
-  additions are lost when the timer switches threads in the middle of one.
-- **Float is safe across threads:** "float checks failed" stays at 0. On
-  the RP2350 any other number means the context switch let one thread's
-  floating-point registers leak into another's. On the RP2040 it would mean
-  the software float routines are disturbed by being switched mid-way.
-- **Both cores run threads:** during a round both cores are busy, and a
-  round finishes sooner than it did on one core. `core 1 not started` would
-  mean core 1 never made its first context switch.
-- **Sleeping works:** between rounds both cores are almost entirely idle,
-  although `blink` and `report` are both alive.
-- **Preemption works:** the `count` and `float` threads never sleep or
-  yield, yet the LED keeps blinking and the report keeps printing while
-  they run.
-- **An interrupt can wake a thread:** the LED blinks, and `blink` shows as
-  `blocked` between blinks, waiting for its semaphore.
-- **Stacks come and go:** the "thread stacks" figure rises by 3584 when a
-  round starts and falls back when its threads have ended.
-- **The heap is safe to share:** "heap blocks damaged" stays at 0, and
-  after each round the heap line returns to what `blink` and `report` hold.
-  The task manager's working data belongs to `top` or the `threads` command,
-  not to `report`.
-- **Slots are reused:** each round's threads get new ids, which climb
-  without limit, while the number of threads that can exist at once
-  (`KERNEL_MAX_THREADS`) stays fixed.
 
 ## Limits of this stage
 
@@ -519,17 +478,18 @@ What this shows:
 
 **Processes own address spaces and resources**, with
 one or more **threads as schedulable execution contexts inside a process**.
-The current `struct thread` is the internal scheduler unit. A process currently
-has one initial thread; nested thread creation is not implemented. Threads in
-the same process will share its memory and
-permissions, but do not share their stacks or CPU register state. The idle
+The current `struct thread` is the internal scheduler unit. A process has an
+initial thread; `thread_spawn()` creates more threads in the same process, and
+any of those threads can spawn another. Threads in the same process share its
+memory and permissions, but do not share their stacks or CPU register state. The idle
 threads are kernel-only execution contexts, not user processes. Distinguish
 process IDs, thread IDs and resource handles; killing a process should stop
 all its threads and reclaim its resources, while killing an individual thread
 should preserve the process if another thread remains. The current process
 API returns IDs, not raw kernel pointers. `thread_yield()` and `thread_sleep()`
 remain thread operations; process lifecycle and inspection use `process_*`
-and `kernel_process_info()`. The parked processes' old names remain as compatibility
+and `kernel_process_info()`, which reports the owning process ID and immediate
+parent thread ID. The parked processes' old names remain as compatibility
 aliases; their raw-pointer creation functions are privileged-only and are
 not suitable for unprivileged processes.
 
@@ -606,10 +566,9 @@ Private arenas and fixed shared memory:
 Remaining boundaries: process kill/cancel does not yet enforce process
 ownership authorization; synchronization objects are still raw pointers
 validated for writable process/shared memory rather than opaque handles.
-Nested thread creation and process-wide teardown are future work. Shared
-memory publication and synchronization
-from [Ideas.log](Ideas.log) can follow as explicit kernel-managed capabilities
-rather than globally accessible data.
+Nested threads share their parent process heap and receive separate stacks.
+They use scheduler slots; the current limit is 32 total process/worker slots.
+Shared memory publication is kernel-managed and atomic across both cores.
 
 ## Stack overflow
 
