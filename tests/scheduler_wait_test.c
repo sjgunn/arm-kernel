@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -6,35 +7,162 @@
 
 static unsigned core;
 static uint32_t now;
+static uint32_t kernel_stack_used[KERNEL_CORES] = {128, 64};
 static uint8_t stack_a[256], stack_b[256], stack_c[256], stack_d[256], stack_idle[128];
+static jmp_buf start_return;
 
-void *arch_init_stack(void *top, void (*entry)(void *), void *arg) { (void)entry; (void)arg; return top; }
-bool arch_sp_is_below(const void *sp, const void *limit) { (void)sp; (void)limit; return false; }
-void arch_pend_switch(void) {}
-void arch_start(void) { abort(); }
-unsigned arch_core(void) { return core; }
-uint32_t arch_heap_size(void) { return 0; }
-void arch_cpu_info(struct cpu_info *info) { (void)info; }
-uint32_t arch_micros(void) { return now; }
-void arch_idle(void) {}
-void arch_wake_cores(void) {}
-uint32_t arch_lock(void) { return 0; }
-void arch_unlock(uint32_t previous) { (void)previous; }
+void *arch_init_stack(void *top, void (*entry)(void *), void *arg)
+{
+    (void)entry;
+    (void)arg;
+    return top;
+}
 
-static void entry(void *arg) { (void)arg; }
+bool arch_sp_is_below(const void *sp, const void *limit)
+{
+    (void)sp;
+    (void)limit;
+    return false;
+}
+
+void arch_pend_switch(void)
+{
+}
+
+void arch_start(void)
+{
+    assert(kernel_started());
+    assert(idle[0].id && idle[1].id && idle[0].id != idle[1].id);
+    assert(idle[0].privileged && idle[1].privileged);
+    assert(kernel_current[0] == NULL && kernel_current[1] == NULL);
+    assert(idle[0].stack_limit == idle_stack[0] && idle[1].stack_limit == idle_stack[1]);
+    longjmp(start_return, 1);
+}
+
+unsigned arch_core(void)
+{
+    return core;
+}
+
+uint32_t arch_heap_size(void)
+{
+    return 0;
+}
+
+void arch_kernel_stack_info(unsigned core, uint32_t *size, uint32_t *used)
+{
+    *size = 2048;
+    *used = core == arch_core() ? kernel_stack_used[core] : 0;
+}
+
+void arch_cpu_info(struct cpu_info *info)
+{
+    (void)info;
+}
+
+uint32_t arch_micros(void)
+{
+    return now;
+}
+
+void arch_idle(void)
+{
+}
+
+void arch_wake_cores(void)
+{
+}
+
+bool arch_privileged(void)
+{
+    return true;
+}
+
+void arch_set_privilege(bool privileged)
+{
+    (void)privileged;
+}
+
+void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap, size_t heap_size)
+{
+    (void)stack;
+    (void)stack_size;
+    (void)heap;
+    (void)heap_size;
+}
+
+bool arch_flash_contains(uintptr_t address, size_t size)
+{
+    (void)address;
+    (void)size;
+    return true;
+}
+
+void arch_usbboot(void)
+{
+    abort();
+}
+
+uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
+{
+    (void)n;
+    (void)a;
+    (void)b;
+    (void)c;
+    abort();
+}
+
+uint32_t arch_lock(void)
+{
+    return 0;
+}
+
+void arch_unlock(uint32_t previous)
+{
+    (void)previous;
+}
+
+uint32_t arch_heap_lock(void)
+{
+    return 0;
+}
+
+void arch_heap_unlock(uint32_t previous)
+{
+    (void)previous;
+}
+
+static void entry(void *arg)
+{
+    (void)arg;
+}
 
 static struct thread_info snapshot(uint32_t id)
 {
     struct thread_info info[KERNEL_MAX_THREAD_INFO];
     unsigned count = kernel_thread_info(info, KERNEL_MAX_THREAD_INFO);
     for (unsigned i = 0; i < count; i++)
-        if (info[i].id == id) return info[i];
+    {
+        if (info[i].id == id)
+        {
+            return info[i];
+        }
+    }
+
     assert(!"missing thread");
     return (struct thread_info){0};
 }
 
 int main(void)
 {
+    struct heap_info heap;
+    kernel_heap_info(&heap);
+    assert(heap.kernel_stack_size == 4096 && heap.kernel_stack_peak == 128);
+    core = 1;
+    kernel_tick();
+    core = 0;
+    kernel_heap_info(&heap);
+    assert(heap.kernel_stack_peak == 192);
     memset(stack_a, STACK_FILL, sizeof stack_a);
     memset(stack_b, STACK_FILL, sizeof stack_b);
     memset(stack_c, STACK_FILL, sizeof stack_c);
@@ -58,6 +186,8 @@ int main(void)
     assert(kernel_pick_next() == &threads[1]);
     assert(threads[0].ready_waiting && threads[0].ready_since == 1000);
     assert(threads[1].cpu_wait_us == 100);
+    assert(snapshot(threads[0].id).cpu_us_core[0] == 300);
+    assert(snapshot(threads[0].id).cpu_us_core[1] == 0);
     now = 1400;
     assert(snapshot(threads[0].id).cpu_wait_us == 1000);
     assert(snapshot(threads[1].id).cpu_wait_us == 100);
@@ -98,8 +228,19 @@ int main(void)
     assert(snapshot(idle[0].id).idle && snapshot(idle[0].id).cpu_wait_us == 0);
     assert(thread_is_idle(idle[0].id));
     assert(!thread_is_idle(threads[0].id) && !thread_is_idle(0) && !thread_is_idle(99999));
+    kernel_current[0] = &idle[0];
+    idle[0].on_core = true;
+    idle[0].cpu_us = 1000;
+    idle[0].run_start = now;
+    now += 500;
+    struct kernel_load load;
+    kernel_load_info(&load);
+    assert(load.idle_us[0] == 1500 && load.idle_us[1] == 0);
+    kernel_current[0] = NULL;
+    idle[0].on_core = false;
+    idle[0].cpu_us = 0;
 
-    threads[2].state = THREAD_OVERFLOWED;
+    threads[2].state = THREAD_EXITING;
     threads[2].ready_waiting = true;
     assert(snapshot(threads[2].id).cpu_wait_us == 0);
 
@@ -118,6 +259,16 @@ int main(void)
     ticks = UINT32_MAX;
     kernel_tick();
     assert(uptime_ticks == 151 && snapshot(threads[3].id).age_us == 51 * KERNEL_TICK_MS * 1000);
+
+    assert(!kernel_started());
+    kernel_current[0] = NULL;
+    kernel_current[1] = NULL;
+    if (setjmp(start_return) == 0)
+    {
+        kernel_start();
+    }
+
+    assert(kernel_started());
 
     puts("scheduler wait tests passed");
     return 0;

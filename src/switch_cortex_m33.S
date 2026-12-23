@@ -29,12 +29,30 @@ isr_pendsv:
     ldr     r2, [r3, r1, lsl #2]        // r2 = this core's outgoing thread, or NULL
     cbz     r2, 1f
 
+    ldr     r3, [r2, #ARCH_THREAD_STATE_OFFSET]
+    cmp     r3, #ARCH_PROCESS_UNUSED
+    beq     1f                          // ended processes need no register save
+    cmp     r3, #ARCH_PROCESS_EXITING
+    beq     1f                          // a faulted PSP may itself be invalid
     mrs     r0, psp                     // r0 = outgoing thread's stack pointer
+    ldr     r3, [r2, #ARCH_THREAD_STACK_LIMIT_OFFSET]
+    movs    r12, #36                    // r4-r11 and LR
+    tst     lr, #0x10
+    it      eq
+    addeq   r12, #64                    // s16-s31 when FP state is active
+    add     r3, r3, r12
+    cmp     r0, r3
+    blo     2f                          // never let privileged save code write below the stack
     tst     lr, #0x10
     it      eq
     vstmdbeq r0!, {s16-s31}             // FP registers the CPU did not push
     stmdb   r0!, {r4-r11, lr}           // registers the CPU did not push
     str     r0, [r2, #ARCH_THREAD_SP_OFFSET]
+    b       1f
+
+2:
+    movs    r3, #0
+    str     r3, [r2, #ARCH_THREAD_SP_OFFSET] // scheduler reports the invalid stack and terminates it
 
 1:
     // ---- Choose the next thread (C code, kernel.c) ----
@@ -46,7 +64,7 @@ isr_pendsv:
     ldmia   r0!, {r4-r11, lr}
     tst     lr, #0x10
     it      eq
-    vldmiaeq r0!, {s16-s31}
+    vldmiaeq r0!, {s16-s31}             // eager FP save is enabled on each core
     msr     psplim, r1                  // CPU faults if the thread overflows its stack
     msr     psp, r0
 
@@ -55,3 +73,21 @@ isr_pendsv:
     bx      lr
 
     .size isr_pendsv, . - isr_pendsv
+
+    .section .text.isr_svcall, "ax"
+    .align 2
+    .global isr_svcall
+    .type isr_svcall, %function
+    .thumb_func
+isr_svcall:
+    // Preserve exception return and align MSP for the C call.
+    push    {r4, lr}
+    tst     lr, #4
+    itt     eq
+    mrseq   r0, msp
+    addeq   r0, #8
+    it      ne
+    mrsne   r0, psp
+    bl      kernel_svcall
+    pop     {r4, pc}
+    .size isr_svcall, . - isr_svcall

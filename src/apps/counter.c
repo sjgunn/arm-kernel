@@ -1,51 +1,56 @@
-#include "apps.h"
+#include "../process.h"
 
 #include <string.h>
 
-static void counter(struct app_context *context)
+static int main(int argc, char **argv)
 {
     uint32_t period = 1000, limit = 0;
 
-    if (context->argc > 3 || (context->argc > 1 && (!app_parse_int(context->argv[1], &period) || !period || period > 60000)) || (context->argc > 2 && !app_parse_int(context->argv[2], &limit)))
+    if (argc > 3 || (argc > 1 && (!process_parse_int(argv[1], &period) || !period || period > 60000)) || (argc > 2 && !process_parse_int(argv[2], &limit)))
     {
-        app_printf(context, "usage: counter [period_ms 1-60000] [count; 0=forever]\n");
-        return;
+        process_printf("usage: counter [period_ms 1-60000] [count; 0=forever]\n");
+        return 0;
     }
 
     uint32_t n = 0, elapsed = 0;
     bool paused = false;
     for (;;)
     {
-        if (app_cancelled(context))
-            return;
+        if (process_cancelled())
+        {
+            return 0;
+        }
+
         int ch;
-        while ((ch = app_getchar(context)) != -1)
+        while ((ch = process_getchar()) != -1)
         {
             if (ch == -2)
             {
-                app_printf(context, "counter: input overflow\n");
+                process_print(app_counter.usage);
             }
+
             else if (ch == 'p')
             {
                 paused = !paused;
             }
+
             else if (ch == 'r')
             {
                 n = 0;
                 elapsed = 0;
-                app_printf(context, "counter reset\n");
+                process_print("counter reset\n");
             }
         }
 
         if (paused)
         {
-            app_sleep(context, 10);
+            process_sleep(10);
             continue;
         }
 
         if (!elapsed)
         {
-            app_printf(context, "counter %lu\n", ++n);
+            process_printf("counter %lu\n", ++n);
             if (limit && n == limit)
             {
                 break;
@@ -58,26 +63,30 @@ static void counter(struct app_context *context)
             wait = 10;
         }
 
-        app_sleep(context, wait);
+        process_sleep(wait);
         elapsed += wait;
         if (elapsed == period)
         {
             elapsed = 0;
         }
     }
+
+    return 0;
 }
 
-static void cleanup(struct app_context *context)
+static void cleanup(void)
 {
-    if (app_cancelled(context))
-        app_printf(context, "counter stopped\n");
+    if (process_cancelled())
+    {
+        process_print("counter stopped\n");
+    }
 }
 
-const struct app app_counter = {
+const struct process app_counter = {
     .name = "counter",
     .help = "[period_ms] [count]: count; p pauses, r resets",
     .usage = "usage: counter [period_ms 1-60000] [count; 0=forever]\n  default: 1000 ms, forever; p pauses/resumes, r resets\n",
-    .stack_size = 2048,
-    .entry = counter,
+    .stack_size = 1024,
+    .entry = main,
     .cleanup = cleanup,
 };

@@ -14,15 +14,54 @@
 
 _Static_assert(offsetof(struct thread, sp) == ARCH_THREAD_SP_OFFSET, "struct thread layout must match arch.h");
 _Static_assert(offsetof(struct thread, stack_limit) == ARCH_THREAD_STACK_LIMIT_OFFSET, "struct thread layout must match arch.h");
+_Static_assert(offsetof(struct thread, state) == ARCH_THREAD_STATE_OFFSET, "thread state layout must match arch.h");
+_Static_assert(PROCESS_UNUSED == ARCH_PROCESS_UNUSED && PROCESS_EXITING == ARCH_PROCESS_EXITING, "process termination states must match arch.h");
 _Static_assert(KERNEL_STACK_SIZE % 8 == 0, "stack size must be a multiple of 8");
+_Static_assert(KERNEL_ARENA_SIZE % 32 == 0 && KERNEL_ARENA_SIZE >= 256, "process arena must be at least 256 bytes and aligned to 32");
+_Static_assert(KERNEL_SHARED_SIZE % 32 == 0 && KERNEL_SHARED_SIZE >= 32, "shared memory must be at least 32 bytes and aligned to 32");
+_Static_assert(SHARED_POOL_SIZE >= SHARED_VALUE_HEADER_SIZE + 1, "shared pool must hold at least one value");
 
 #define IDLE_STACK_SIZE 128
 #define MIN_STACK_SIZE 128 // a smaller request is raised to this
 #define DMESG_RING_BUFFER_SIZE 32000
+#define FAULT_CFSR_IACCVIOL (1u << 0)
+#define FAULT_CFSR_DACCVIOL (1u << 1)
+#define FAULT_CFSR_MUNSTKERR (1u << 3)
+#define FAULT_CFSR_MSTKERR (1u << 4)
+#define FAULT_CFSR_MMARVALID (1u << 7)
+#define FAULT_CFSR_STKOF (1u << 20)
+#define FAULT_CFSR_DIVBYZERO (1u << 25)
+
+struct process_create_args
+{
+    const char *name;
+    process_entry_t entry;
+    void *arg;
+    size_t stack_size;
+    size_t heap_size;
+};
+
+static struct thread *create_process(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size, uint32_t *id, bool service);
+static void process_exit_impl(void);
+static void kernel_message_text_impl(const char *category, enum severity severity, const char *message);
+static size_t console_queue(const char *text, size_t size);
+static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason);
+static bool process_writable(const struct thread *t, uintptr_t address, size_t size);
+static bool process_readable(const struct thread *t, uintptr_t address, size_t size);
+static bool process_string(const struct thread *t, const char *text, size_t limit, bool writable);
+
+#define CALL(number, a, b, c) arch_syscall(KERNEL_SYSCALL_##number, (uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c))
+#define CONSOLE_INVALID (UINTPTR_MAX)
 
 // The table holds what the kernel knows about each thread. A thread's stack
 // is not here: it is taken from the heap when the thread is created.
 static struct thread threads[KERNEL_MAX_THREADS];
+static uint8_t shared_memory[KERNEL_SHARED_SIZE] __attribute__((aligned(32)));
+static uint8_t shared_pool[SHARED_POOL_SIZE] __attribute__((aligned(4)));
+static size_t shared_pool_used;
+static uint32_t shared_pool_count;
+static uint8_t console_output[8192];
+static size_t console_head, console_tail;
 
 // A core runs its idle thread only when no thread in the table is ready.
 // Idle threads live outside the table so that they never take a turn in the
@@ -35,8 +74,8 @@ static uint8_t idle_stack[KERNEL_CORES][IDLE_STACK_SIZE] __attribute__((aligned(
 // search begin at slot 0.
 static unsigned last_slot = KERNEL_MAX_THREADS - 1;
 
-static uint32_t ticks;                    // the kernel's clock: core 0's timer interrupts so far
-static uint64_t uptime_ticks;             // does not wrap with ticks; for thread ages
+static uint32_t ticks; // the kernel's clock: core 0's timer interrupts so far
+static uint64_t uptime_ticks; // does not wrap with ticks; for thread ages
 static uint32_t idle_ticks[KERNEL_CORES]; // each core's timer interrupts that found it idle
 // static uint32_t switch_count[KERNEL_CORES]; // each core's context switches
 
@@ -50,7 +89,7 @@ static uint32_t last_id; // the id given to the most recently created thread
 // oldest ones, and the new message overwrites them.
 static uint8_t dmesg_ring_buffer[DMESG_RING_BUFFER_SIZE] = {0};
 static uint64_t dmesg_start; // position of the oldest message still in the buffer
-static uint64_t dmesg_end;   // position the next message will be written at
+static uint64_t dmesg_end; // position the next message will be written at
 
 static bool started = false;
 
@@ -58,10 +97,10 @@ static bool started = false;
 // category follow, then those of its text; neither has an end-of-string.
 struct message_header
 {
-    uint16_t size;           // bytes the whole message takes, this header included
-    uint8_t severity;        // an enum severity
+    uint16_t size; // bytes the whole message takes, this header included
+    uint8_t severity; // an enum severity
     uint8_t category_length; // characters of category; the rest of the message is text
-    uint32_t tick;           // when it was written
+    uint32_t tick; // when it was written
 };
 
 _Static_assert(DMESG_RING_BUFFER_SIZE >= sizeof(struct message_header) + KERNEL_MESSAGE_CATEGORY_SIZE + KERNEL_MESSAGE_TEXT_SIZE,
@@ -75,30 +114,28 @@ _Static_assert(DMESG_RING_BUFFER_SIZE >= sizeof(struct message_header) + KERNEL_
 // them has reached the end of its stack, or gone past it.
 #define STACK_GUARD_BYTES 16
 
-// Every block from kernel_malloc() starts with one of these, just before the
-// memory the caller sees, so that kernel_free() knows its size and whose
-// count to reduce. Aligned so that the caller's memory is too.
 struct heap_block
 {
-    struct thread *owner; // the thread that allocated it, or NULL
-    uint32_t owner_id;    // that thread's id, in case its slot has a new thread by now
-    uint32_t size;        // bytes the caller asked for
-    uint32_t is_stack;    // nonzero if the kernel took it as a thread's stack
-} __attribute__((aligned(8)));
+    struct thread *owner;
+    uint32_t owner_id;
+    uintptr_t start;
+    size_t size;
+    size_t requested;
+    bool allocated;
+};
 
 static struct kernel_mutex heap_mutex; // one thread at a time in malloc() and free()
+static struct heap_block heap_blocks[KERNEL_MAX_HEAP_BLOCKS];
 static uint32_t heap_used;
 static uint32_t heap_peak;
 static uint32_t heap_stack_bytes; // how much of heap_used is thread stacks
-static uint32_t heap_quarantined; // part of heap_stack_bytes never returned to malloc
-
+static uint32_t arena_bytes;
+static uint32_t kernel_stack_peak[KERNEL_CORES];
 // The thread each core is running. NULL until that core's first switch.
 struct thread *kernel_current[KERNEL_CORES];
 
-// Checked each time a thread is switched out, when its stack pointer has
-// just been saved. It cannot stop the overflow happening, only notice it
-// within a time slice: by then the thread may already have written beyond
-// its own stack.
+// A software fallback for stack guard corruption; MPU/PSPLIM catch most
+// overflows immediately and prevent access outside the process's arena.
 static bool stack_overflowed(const struct thread *t)
 {
     const uint8_t *guard = t->stack_limit;
@@ -106,6 +143,12 @@ static bool stack_overflowed(const struct thread *t)
     {
         return false;
     }
+
+    if (t->sp == NULL)
+    {
+        return true;
+    }
+
     for (unsigned i = 0; i < STACK_GUARD_BYTES; i++)
     {
         if (guard[i] != STACK_FILL)
@@ -113,9 +156,20 @@ static bool stack_overflowed(const struct thread *t)
             return true;
         }
     }
+
     // A thread can also step over the guard without writing to it, by
     // reserving a large local variable. Then its stack pointer gives it away.
     return arch_sp_is_below(t->sp, t->stack_limit);
+}
+
+static void sample_kernel_stack(unsigned core)
+{
+    uint32_t size, used;
+    arch_kernel_stack_info(core, &size, &used);
+    if (used > kernel_stack_peak[core])
+    {
+        kernel_stack_peak[core] = used;
+    }
 }
 
 // Make every thread that is blocked waiting for `object` ready again, and say
@@ -149,11 +203,63 @@ static bool wake_waiters(const void *object)
         if (t->state == THREAD_BLOCKED && t->waiting_for == object)
         {
             if (!woke)
+            {
                 now = arch_micros();
+            }
+
             ready(t, now);
             woke = true;
         }
     }
+
+    return woke;
+}
+
+static void track_mutex(struct thread *t, struct kernel_mutex *m)
+{
+    if (t)
+    {
+        m->next_owned = t->mutexes;
+        t->mutexes = m;
+    }
+}
+
+static void untrack_mutex(struct thread *t, struct kernel_mutex *m)
+{
+    if (!t)
+    {
+        return;
+    }
+
+    struct kernel_mutex **link = &t->mutexes;
+    while (*link && *link != m)
+    {
+        link = &(*link)->next_owned;
+    }
+
+    if (*link)
+    {
+        *link = m->next_owned;
+    }
+
+    m->next_owned = NULL;
+}
+
+static bool release_process_mutexes(struct thread *t)
+{
+    bool woke = false;
+    while (t && t->mutexes)
+    {
+        struct kernel_mutex *m = t->mutexes;
+        t->mutexes = m->next_owned;
+        m->next_owned = NULL;
+        if (m->owner == t)
+        {
+            m->owner = NULL;
+            woke |= wake_waiters(m);
+        }
+    }
+
     return woke;
 }
 
@@ -163,6 +269,72 @@ static bool wake_waiters(const void *object)
 static struct thread *self(void)
 {
     return kernel_current[arch_core()];
+}
+
+static bool range_contains(uintptr_t start, size_t size, uintptr_t address, size_t length)
+{
+    return start && address >= start && address - start <= size && length <= size - (address - start);
+}
+
+static bool process_writable(const struct thread *t, uintptr_t address, size_t size)
+{
+    if (t == NULL || t->privileged)
+    {
+        return true;
+    }
+
+    if (range_contains((uintptr_t)shared_memory, sizeof shared_memory, address, size))
+    {
+        return true;
+    }
+
+    if (!t->arena_owned)
+    {
+        return false;
+    }
+
+    return range_contains((uintptr_t)t->stack_limit, t->stack_size, address, size) ||
+           range_contains((uintptr_t)t->heap_start, t->heap_size, address, size);
+}
+
+static bool process_readable(const struct thread *t, uintptr_t address, size_t size)
+{
+    return process_writable(t, address, size) || arch_flash_contains(address, size);
+}
+
+static bool process_string(const struct thread *t, const char *text, size_t limit, bool writable)
+{
+    if (text == NULL)
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < limit; i++)
+    {
+        if (!(writable ? process_writable(t, (uintptr_t)text + i, 1) : process_readable(t, (uintptr_t)text + i, 1)))
+        {
+            return false;
+        }
+
+        if (text[i] == '\0')
+        {
+            return true;
+        }
+    }
+
+    return true;
+}
+
+static void copy_process_name(char *out, const char *name)
+{
+    size_t n = 0;
+    while (n + 1 < KERNEL_PROCESS_NAME_SIZE && name[n])
+    {
+        out[n] = name[n];
+        n++;
+    }
+
+    out[n] = '\0';
 }
 
 static void heap_operation_end(void)
@@ -175,40 +347,44 @@ static void heap_operation_end(void)
         t->heap_operation = false;
         cancel = t->cancel_pending;
     }
+
     arch_unlock(lock);
     if (cancel)
     {
-        thread_exit();
+        process_exit_impl();
     }
 }
 
-static void quarantine_stack(struct thread *t)
+static void init_thread(struct thread *t, const char *name, uint8_t *stack, size_t stack_size, process_entry_t entry, void *arg)
 {
-    if (t->stack_limit)
-    {
-        heap_quarantined += t->stack_size;
-        t->stack_limit = NULL;
-    }
-}
-
-static void init_thread(struct thread *t, const char *name, uint8_t *stack, size_t stack_size, thread_entry_t entry, void *arg)
-{
-    t->name = name;
+    copy_process_name(t->name_storage, name);
+    t->name = t->name_storage;
     if (++last_id == 0)
     {
         ++last_id;
     }
+
     t->id = last_id;
     t->last_core = -1;
     t->cpu_us = 0;
+    memset(t->cpu_us_core, 0, sizeof t->cpu_us_core);
     t->cpu_wait_us = 0;
     t->created_tick = uptime_ticks;
     t->ready_since = 0;
     t->ready_waiting = false;
     t->heap_bytes = 0;
+    t->storage = NULL;
     t->heap_operation = false;
     t->cancel_pending = false;
     t->cancel_requested = false;
+    t->privileged = false;
+    t->arena_owned = false;
+    t->arena = NULL;
+    t->arena_allocation = NULL;
+    t->heap_start = NULL;
+    t->heap_size = 0;
+    t->heap_cursor = 0;
+    t->mutexes = NULL;
     t->stack_limit = stack;
     t->stack_size = stack_size;
     t->sp = arch_init_stack(stack + stack_size, entry, arg);
@@ -227,7 +403,7 @@ static void idle_thread(void *arg)
     }
 }
 
-void thread_exit(void)
+static void process_exit_impl(void)
 {
     // From here on no scheduler chooses this thread again. Its slot and
     // stack stay reserved until the switch below has moved off this stack,
@@ -236,18 +412,38 @@ void thread_exit(void)
     uint32_t lock = arch_lock();
     self()->state = THREAD_UNUSED;
     self()->ready_waiting = false;
+    bool woke = release_process_mutexes(self());
     arch_unlock(lock);
-    arch_pend_switch();
+    if (woke)
+    {
+        arch_wake_cores();
+    }
 
-    panic("thread_exit: a thread ran again after ending");
+    arch_pend_switch();
 }
 
-bool thread_kill(uint32_t id)
+void process_exit(void)
+{
+    if (!arch_privileged())
+    {
+        CALL(EXIT, 0, 0, 0);
+    }
+
+    else
+    {
+        process_exit_impl();
+    }
+
+    panic("process_exit: a process ran again after ending");
+}
+
+static bool process_kill_impl(uint32_t id)
 {
     if (!id)
     {
         return false;
     }
+
     uint32_t lock = arch_lock();
     for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
     {
@@ -256,73 +452,98 @@ bool thread_kill(uint32_t id)
         {
             continue;
         }
-        if (t->state == THREAD_OVERFLOWED)
+
+        if (t->privileged && t->arena_owned)
         {
-            quarantine_stack(t);
-            t->state = THREAD_UNUSED;
-            t->ready_waiting = false;
             arch_unlock(lock);
-            return true;
+            return false;
         }
+
         if (t->heap_operation)
         {
             t->cancel_pending = true;
             arch_unlock(lock);
             return true;
         }
+
         if (t == self())
         {
             arch_unlock(lock);
-            thread_exit();
+            process_exit_impl();
+            return true;
         }
+
         t->state = t->on_core ? THREAD_EXITING : THREAD_UNUSED;
         t->ready_waiting = false;
+        if (!t->on_core)
+        {
+            release_process_mutexes(t);
+        }
+
         arch_unlock(lock);
         arch_wake_cores();
         return true;
     }
+
     arch_unlock(lock);
     return false;
 }
 
-bool thread_cancel(uint32_t id)
+bool process_kill(uint32_t id)
+{
+    return arch_privileged() ? process_kill_impl(id) : CALL(KILL, id, 0, 0);
+}
+
+static bool process_cancel_impl(uint32_t id)
 {
     if (!id)
+    {
         return false;
+    }
+
     uint32_t lock = arch_lock();
     for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
     {
         struct thread *t = &threads[i];
         if (t->id != id || t->state == THREAD_UNUSED || t->state == THREAD_EXITING)
-            continue;
-        if (t->state == THREAD_OVERFLOWED)
         {
-            quarantine_stack(t);
-            t->state = THREAD_UNUSED;
-            t->ready_waiting = false;
-            arch_unlock(lock);
-            return true;
+            continue;
         }
+
+        if (t->privileged && t->arena_owned)
+        {
+            arch_unlock(lock);
+            return false;
+        }
+
         if (t->cancel_requested)
         {
             arch_unlock(lock);
             return true;
         }
+
         t->cancel_requested = true;
         if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED)
         {
             t->waiting_for = NULL;
             ready(t, arch_micros());
         }
+
         arch_unlock(lock);
         arch_wake_cores();
         return true;
     }
+
     arch_unlock(lock);
     return false;
 }
 
-bool thread_cancelled(void)
+bool process_cancel(uint32_t id)
+{
+    return arch_privileged() ? process_cancel_impl(id) : CALL(CANCEL, id, 0, 0);
+}
+
+static bool process_cancelled_impl(void)
 {
     uint32_t lock = arch_lock();
     struct thread *t = self();
@@ -331,10 +552,18 @@ bool thread_cancelled(void)
     return cancelled;
 }
 
-bool thread_cancel_requested(uint32_t id)
+bool process_cancelled(void)
+{
+    return arch_privileged() ? process_cancelled_impl() : CALL(CANCELLED, 0, 0, 0);
+}
+
+static bool process_cancel_requested_impl(uint32_t id)
 {
     if (!id)
+    {
         return false;
+    }
+
     uint32_t lock = arch_lock();
     for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
     {
@@ -345,25 +574,33 @@ bool thread_cancel_requested(uint32_t id)
             return requested;
         }
     }
+
     arch_unlock(lock);
     return false;
 }
 
-bool thread_exists(uint32_t id)
+bool process_cancel_requested(uint32_t id)
+{
+    return arch_privileged() ? process_cancel_requested_impl(id) : CALL(CANCEL_REQUESTED, id, 0, 0);
+}
+
+static bool process_exists_impl(uint32_t id)
 {
     if (!id)
     {
         return false;
     }
+
     uint32_t lock = arch_lock();
     for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
     {
-        if (threads[i].id == id && threads[i].state != THREAD_UNUSED && threads[i].state != THREAD_OVERFLOWED)
+        if (threads[i].id == id && threads[i].state != THREAD_UNUSED)
         {
             arch_unlock(lock);
             return true;
         }
     }
+
     for (unsigned i = 0; i < KERNEL_CORES; i++)
     {
         if (idle[i].id == id)
@@ -372,23 +609,37 @@ bool thread_exists(uint32_t id)
             return true;
         }
     }
+
     arch_unlock(lock);
     return false;
 }
 
-uint32_t thread_current_id(void)
+bool process_exists(uint32_t id)
+{
+    return arch_privileged() ? process_exists_impl(id) : CALL(EXISTS, id, 0, 0);
+}
+
+static uint32_t process_current_id_impl(void)
 {
     uint32_t lock = arch_lock();
     struct thread *t = self();
-    uint32_t id = t ? t->id : 0;
+    uint32_t id = t && (t->arena_owned || !t->privileged) ? t->id : 0;
     arch_unlock(lock);
     return id;
 }
 
-bool thread_is_idle(uint32_t id)
+uint32_t process_current_id(void)
+{
+    return arch_privileged() ? process_current_id_impl() : CALL(CURRENT_ID, 0, 0, 0);
+}
+
+static bool kernel_is_idle_impl(uint32_t id)
 {
     if (!id)
+    {
         return false;
+    }
+
     uint32_t lock = arch_lock();
     for (unsigned core = 0; core < KERNEL_CORES; core++)
     {
@@ -398,6 +649,33 @@ bool thread_is_idle(uint32_t id)
             return true;
         }
     }
+
+    arch_unlock(lock);
+    return false;
+}
+
+bool kernel_is_idle(uint32_t id)
+{
+    return arch_privileged() ? kernel_is_idle_impl(id) : CALL(IS_IDLE, id, 0, 0);
+}
+
+bool kernel_process_service(uint32_t id)
+{
+    if (!arch_privileged())
+    {
+        return CALL(SERVICE, id, 0, 0);
+    }
+
+    uint32_t lock = arch_lock();
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
+    {
+        if (threads[i].id == id && threads[i].privileged && threads[i].arena_owned)
+        {
+            arch_unlock(lock);
+            return true;
+        }
+    }
+
     arch_unlock(lock);
     return false;
 }
@@ -409,21 +687,30 @@ void kernel_start(void)
     {
         memset(idle_stack[core], STACK_FILL, IDLE_STACK_SIZE);
         init_thread(&idle[core], idle_name[core], idle_stack[core], IDLE_STACK_SIZE, idle_thread, NULL);
+        idle[core].privileged = true;
         idle[core].ready_waiting = false;
     }
 
-    kernel_message_text("kernel", SEVERITY_NORMAL, "started");
+    kernel_message_text("kernel", SEVERITY_NORMAL, "Startup complete");
 
-    arch_start();
     started = true;
+    arch_start();
 }
 
 void thread_yield(void)
 {
-    arch_pend_switch();
+    if (arch_privileged())
+    {
+        arch_pend_switch();
+    }
+
+    else
+    {
+        CALL(YIELD, 0, 0, 0);
+    }
 }
 
-void thread_sleep(uint32_t ms)
+static void thread_sleep_impl(uint32_t ms)
 {
     uint32_t lock = arch_lock();
     if (self()->cancel_requested)
@@ -431,6 +718,7 @@ void thread_sleep(uint32_t ms)
         arch_unlock(lock);
         return;
     }
+
     self()->wake_tick = ticks + ms / KERNEL_TICK_MS;
     self()->state = THREAD_SLEEPING;
     arch_unlock(lock);
@@ -439,7 +727,20 @@ void thread_sleep(uint32_t ms)
     arch_pend_switch();
 }
 
-void kernel_mutex_lock(struct kernel_mutex *m)
+void thread_sleep(uint32_t ms)
+{
+    if (arch_privileged())
+    {
+        thread_sleep_impl(ms);
+    }
+
+    else
+    {
+        CALL(SLEEP, ms, 0, 0);
+    }
+}
+
+static void kernel_mutex_lock_impl(struct kernel_mutex *m)
 {
     for (;;)
     {
@@ -447,13 +748,16 @@ void kernel_mutex_lock(struct kernel_mutex *m)
         if (m->owner == NULL)
         {
             m->owner = self();
+            track_mutex(self(), m);
             if (m == &heap_mutex && m->owner)
             {
                 m->owner->heap_operation = true;
             }
+
             arch_unlock(lock);
             return;
         }
+
         if (m->owner == self())
         {
             const char *name = self()->name;
@@ -470,7 +774,96 @@ void kernel_mutex_lock(struct kernel_mutex *m)
     }
 }
 
-bool kernel_mutex_lock_cancelable(struct kernel_mutex *m)
+static bool syscall_mutex_lock(struct kernel_mutex *m, bool cancelable)
+{
+    if (m == NULL)
+    {
+        return false;
+    }
+
+    struct thread *t = self();
+    if (t == NULL)
+    {
+        return false;
+    }
+
+    uint32_t lock = arch_lock();
+    if (m->owner == t)
+    {
+        arch_unlock(lock);
+        panic("kernel_mutex_lock: '%s' already holds this mutex", t->name);
+    }
+
+    if (cancelable && t->cancel_requested)
+    {
+        arch_unlock(lock);
+        return true;
+    }
+
+    if (m->owner == NULL)
+    {
+        m->owner = t;
+        track_mutex(t, m);
+        arch_unlock(lock);
+        return true;
+    }
+
+    t->waiting_for = m;
+    t->state = THREAD_BLOCKED;
+    arch_unlock(lock);
+    arch_pend_switch();
+    return false;
+}
+
+static bool kernel_mutex_try_lock_impl(struct kernel_mutex *m)
+{
+    if (!m)
+    {
+        return false;
+    }
+
+    uint32_t lock = arch_lock();
+    struct thread *t = self();
+    if (m->owner)
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    m->owner = t;
+    track_mutex(t, m);
+    if (m == &heap_mutex && t)
+    {
+        t->heap_operation = true;
+    }
+
+    arch_unlock(lock);
+    return true;
+}
+
+bool kernel_mutex_try_lock(struct kernel_mutex *m)
+{
+    return arch_privileged() ? kernel_mutex_try_lock_impl(m) : CALL(MUTEX_TRY_LOCK, m, 0, 0);
+}
+
+void kernel_mutex_lock(struct kernel_mutex *m)
+{
+    if (arch_privileged())
+    {
+        kernel_mutex_lock_impl(m);
+    }
+
+    else
+    {
+        uintptr_t result;
+        do
+        {
+            result = CALL(MUTEX_LOCK, m, 0, 0);
+        } while (result == 0);
+    }
+}
+
+static bool kernel_mutex_lock_cancelable_impl(struct kernel_mutex *m)
 {
     for (;;)
     {
@@ -482,17 +875,21 @@ bool kernel_mutex_lock_cancelable(struct kernel_mutex *m)
             arch_unlock(lock);
             panic("kernel_mutex_lock: '%s' already holds this mutex", name);
         }
+
         if (t->cancel_requested)
         {
             arch_unlock(lock);
             return false;
         }
+
         if (m->owner == NULL)
         {
             m->owner = t;
+            track_mutex(t, m);
             arch_unlock(lock);
             return true;
         }
+
         t->waiting_for = m;
         t->state = THREAD_BLOCKED;
         arch_unlock(lock);
@@ -500,7 +897,24 @@ bool kernel_mutex_lock_cancelable(struct kernel_mutex *m)
     }
 }
 
-void kernel_mutex_unlock(struct kernel_mutex *m)
+bool kernel_mutex_lock_cancelable(struct kernel_mutex *m)
+{
+    if (arch_privileged())
+    {
+        return kernel_mutex_lock_cancelable_impl(m);
+    }
+
+    for (;;)
+    {
+        uintptr_t result = CALL(MUTEX_LOCK_CANCELABLE, m, 0, 0);
+        if (result)
+        {
+            return result == 1;
+        }
+    }
+}
+
+static void kernel_mutex_unlock_impl(struct kernel_mutex *m)
 {
     uint32_t lock = arch_lock();
     if (m->owner != self())
@@ -509,7 +923,9 @@ void kernel_mutex_unlock(struct kernel_mutex *m)
         arch_unlock(lock);
         panic("kernel_mutex_unlock: '%s' does not hold this mutex", name);
     }
+
     m->owner = NULL;
+    untrack_mutex(self(), m);
 
     // Wake every thread that was waiting for this mutex. Each tries again
     // when its turn comes; the first to run takes it and the rest block again.
@@ -521,7 +937,20 @@ void kernel_mutex_unlock(struct kernel_mutex *m)
     }
 }
 
-void kernel_semaphore_wait(struct kernel_semaphore *s)
+void kernel_mutex_unlock(struct kernel_mutex *m)
+{
+    if (arch_privileged())
+    {
+        kernel_mutex_unlock_impl(m);
+    }
+
+    else
+    {
+        CALL(MUTEX_UNLOCK, m, 0, 0);
+    }
+}
+
+static void kernel_semaphore_wait_impl(struct kernel_semaphore *s)
 {
     for (;;)
     {
@@ -542,7 +971,56 @@ void kernel_semaphore_wait(struct kernel_semaphore *s)
     }
 }
 
-bool kernel_semaphore_wait_cancelable(struct kernel_semaphore *s)
+static unsigned syscall_semaphore_wait(struct kernel_semaphore *s, bool cancelable)
+{
+    if (s == NULL)
+    {
+        return 2;
+    }
+
+    struct thread *t = self();
+    if (t == NULL)
+    {
+        return 2;
+    }
+
+    uint32_t lock = arch_lock();
+    if (cancelable && t->cancel_requested)
+    {
+        arch_unlock(lock);
+        return 2;
+    }
+
+    if (s->count > 0)
+    {
+        s->count--;
+        arch_unlock(lock);
+        return 1;
+    }
+
+    t->waiting_for = s;
+    t->state = THREAD_BLOCKED;
+    arch_unlock(lock);
+    arch_pend_switch();
+    return 0;
+}
+
+void kernel_semaphore_wait(struct kernel_semaphore *s)
+{
+    if (arch_privileged())
+    {
+        kernel_semaphore_wait_impl(s);
+    }
+
+    else
+    {
+        while (!CALL(SEMAPHORE_WAIT, s, 0, 0))
+        {
+        }
+    }
+}
+
+static bool kernel_semaphore_wait_cancelable_impl(struct kernel_semaphore *s)
 {
     for (;;)
     {
@@ -553,12 +1031,14 @@ bool kernel_semaphore_wait_cancelable(struct kernel_semaphore *s)
             arch_unlock(lock);
             return false;
         }
+
         if (s->count > 0)
         {
             s->count--;
             arch_unlock(lock);
             return true;
         }
+
         t->waiting_for = s;
         t->state = THREAD_BLOCKED;
         arch_unlock(lock);
@@ -566,19 +1046,44 @@ bool kernel_semaphore_wait_cancelable(struct kernel_semaphore *s)
     }
 }
 
-bool kernel_semaphore_try_wait(struct kernel_semaphore *s)
+bool kernel_semaphore_wait_cancelable(struct kernel_semaphore *s)
+{
+    if (arch_privileged())
+    {
+        return kernel_semaphore_wait_cancelable_impl(s);
+    }
+
+    for (;;)
+    {
+        uintptr_t result = CALL(SEMAPHORE_WAIT_CANCELABLE, s, 0, 0);
+        if (result)
+        {
+            return result == 1;
+        }
+    }
+}
+
+static bool kernel_semaphore_try_wait_impl(struct kernel_semaphore *s)
 {
     uint32_t lock = arch_lock();
     bool available = s->count > 0;
     if (available)
+    {
         s->count--;
+    }
+
     arch_unlock(lock);
     return available;
 }
 
 // Safe in an interrupt handler: it only takes the kernel lock, which is held
 // with interrupts off, so a handler can never find its own core holding it.
-void kernel_semaphore_signal(struct kernel_semaphore *s)
+bool kernel_semaphore_try_wait(struct kernel_semaphore *s)
+{
+    return arch_privileged() ? kernel_semaphore_try_wait_impl(s) : CALL(SEMAPHORE_TRY_WAIT, s, 0, 0);
+}
+
+static void kernel_semaphore_signal_impl(struct kernel_semaphore *s)
 {
     uint32_t lock = arch_lock();
     s->count++;
@@ -590,108 +1095,268 @@ void kernel_semaphore_signal(struct kernel_semaphore *s)
     }
 }
 
-// Take a block from the heap and count it. A thread's stack is not charged
-// to the thread that asked for it to be created.
-static void *heap_take(size_t size, bool is_stack)
+void kernel_semaphore_signal(struct kernel_semaphore *s)
 {
-    kernel_mutex_lock(&heap_mutex);
-    struct heap_block *block = malloc(sizeof *block + size);
-    kernel_mutex_unlock(&heap_mutex);
-    if (block == NULL)
+    if (arch_privileged())
     {
-        heap_operation_end();
-        return NULL;
+        kernel_semaphore_signal_impl(s);
     }
 
-    uint32_t lock = arch_lock();
-    block->size = size;
-    block->is_stack = is_stack;
-    block->owner = is_stack ? NULL : self(); // also NULL if called before kernel_start()
-    block->owner_id = 0;
-    if (block->owner != NULL)
+    else
     {
-        block->owner_id = block->owner->id;
-        block->owner->heap_bytes += size;
+        CALL(SEMAPHORE_SIGNAL, s, 0, 0);
     }
-    if (is_stack)
-    {
-        heap_stack_bytes += size;
-    }
+}
+
+static void heap_charge(struct thread *t, size_t size)
+{
+    t->heap_bytes += size;
     heap_used += size;
     if (heap_used > heap_peak)
     {
         heap_peak = heap_used;
     }
-    arch_unlock(lock);
-
-    heap_operation_end();
-    return block + 1;
 }
 
-void kernel_free(void *memory)
+static struct heap_block *free_block(void)
+{
+    for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
+    {
+        if (heap_blocks[i].owner == NULL)
+        {
+            return &heap_blocks[i];
+        }
+    }
+
+    return NULL;
+}
+
+static bool owns_block(const struct heap_block *b, const struct thread *t)
+{
+    return b->owner == t && b->owner_id == t->id;
+}
+
+static void heap_merge(struct thread *t)
+{
+    for (;;)
+    {
+        bool merged = false;
+        for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS && !merged; i++)
+        {
+            struct heap_block *a = &heap_blocks[i];
+            if (!owns_block(a, t) || a->allocated)
+            {
+                continue;
+            }
+
+            for (unsigned j = 0; j < KERNEL_MAX_HEAP_BLOCKS; j++)
+            {
+                struct heap_block *b = &heap_blocks[j];
+                if (i == j || !owns_block(b, t) || b->allocated)
+                {
+                    continue;
+                }
+
+                if (a->start + a->size == b->start)
+                {
+                    a->size += b->size;
+                    *b = (struct heap_block){0};
+                    merged = true;
+                    break;
+                }
+            }
+        }
+
+        if (!merged)
+        {
+            return;
+        }
+    }
+}
+
+static void *heap_release(struct thread *t)
+{
+    for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
+    {
+        struct heap_block *b = &heap_blocks[i];
+        if (owns_block(b, t))
+        {
+            if (b->allocated)
+            {
+                heap_used -= b->requested;
+            }
+
+            *b = (struct heap_block){0};
+        }
+    }
+
+    heap_stack_bytes -= t->stack_size;
+    heap_used -= t->stack_size;
+    arena_bytes -= KERNEL_ARENA_SIZE;
+    t->heap_bytes = 0;
+    t->arena_owned = false;
+    t->arena = NULL;
+    void *allocation = t->arena_allocation;
+    t->arena_allocation = NULL;
+    t->heap_start = NULL;
+    t->heap_size = 0;
+    t->heap_cursor = 0;
+    t->stack_limit = NULL;
+    return allocation;
+}
+
+static void *heap_allocate(struct thread *t, size_t size)
+{
+    if (!t || !t->arena_owned || !size || size > t->heap_size)
+    {
+        return NULL;
+    }
+
+    size_t aligned = (size + 7) & ~(size_t)7;
+    if (aligned < size || aligned > t->heap_size)
+    {
+        return NULL;
+    }
+
+    for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
+    {
+        struct heap_block *b = &heap_blocks[i];
+        if (!owns_block(b, t) || b->allocated || b->size < aligned)
+        {
+            continue;
+        }
+
+        size_t remainder = b->size - aligned;
+        if (remainder >= 8)
+        {
+            struct heap_block *split = free_block();
+            if (split)
+            {
+                *split = (struct heap_block){.owner = t, .owner_id = t->id, .start = b->start + aligned, .size = remainder};
+                b->size = aligned;
+            }
+        }
+
+        b->requested = size;
+        b->allocated = true;
+        heap_charge(t, size);
+        return (void *)b->start;
+    }
+
+    if (aligned > t->heap_size - t->heap_cursor)
+    {
+        return NULL;
+    }
+
+    struct heap_block *b = free_block();
+    if (!b)
+    {
+        return NULL;
+    }
+
+    uintptr_t start = (uintptr_t)t->heap_start + t->heap_cursor;
+    *b = (struct heap_block){.owner = t, .owner_id = t->id, .start = start, .size = aligned, .requested = size, .allocated = true};
+    t->heap_cursor += aligned;
+    heap_charge(t, size);
+    return (void *)start;
+}
+
+static void kernel_free_impl(void *memory)
 {
     if (memory == NULL)
     {
         return;
     }
-    struct heap_block *block = (struct heap_block *)memory - 1;
 
-    kernel_mutex_lock(&heap_mutex);
+    uint32_t heap_lock = arch_heap_lock();
     uint32_t lock = arch_lock();
-    heap_used -= block->size;
-    if (block->is_stack)
+    struct thread *t = self();
+    for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
     {
-        heap_stack_bytes -= block->size;
-    }
-    // Take it off its owner's count, unless that thread has ended and its
-    // slot now belongs to a different thread.
-    if (block->owner != NULL && block->owner->id == block->owner_id)
-    {
-        block->owner->heap_bytes -= block->size;
-    }
-    arch_unlock(lock);
-
-    free(block);
-    kernel_mutex_unlock(&heap_mutex);
-    heap_operation_end();
-}
-
-// A thread cannot free its own stack when it ends, because it is still
-// standing on it. So the stacks of ended threads are given back here, by
-// whichever thread next asks the kernel about memory. A stack is ready to go
-// once its thread has ended and its core has switched away from it.
-static void free_ended_stacks(void)
-{
-    for (;;)
-    {
-        void *stack = NULL;
-        uint32_t lock = arch_lock();
-        for (unsigned slot = 0; slot < KERNEL_MAX_THREADS && stack == NULL; slot++)
+        struct heap_block *b = &heap_blocks[i];
+        if (b->owner && b->allocated && b->start == (uintptr_t)memory)
         {
-            struct thread *t = &threads[slot];
-            if (t->state == THREAD_UNUSED && !t->on_core && t->stack_limit != NULL)
+            if (t && owns_block(b, t))
             {
-                stack = t->stack_limit;
-                t->stack_limit = NULL;
+                heap_used -= b->requested;
+                t->heap_bytes -= b->requested;
+                b->requested = 0;
+                b->allocated = false;
+                heap_merge(t);
             }
-        }
-        arch_unlock(lock);
 
-        if (stack == NULL)
-        {
+            else
+            {
+                arch_unlock(lock);
+                arch_heap_unlock(heap_lock);
+                kernel_message_text_impl("heap", SEVERITY_WARNING, "free rejected: allocation belongs to another process");
+                return;
+            }
+
+            arch_unlock(lock);
+            arch_heap_unlock(heap_lock);
             return;
         }
-        kernel_free(stack); // not while locked: this can wait for another thread
     }
+
+    arch_unlock(lock);
+    arch_heap_unlock(heap_lock);
+    kernel_message_text_impl("heap", SEVERITY_WARNING, "free rejected: invalid allocation");
+}
+
+void kernel_free(void *memory)
+{
+    if (arch_privileged())
+    {
+        kernel_free_impl(memory);
+    }
+
+    else
+    {
+        CALL(FREE, memory, 0, 0);
+    }
+}
+
+static void free_ended_stacks(void)
+{
+    void *freed[KERNEL_MAX_PROCESSES];
+    unsigned count = 0;
+    uint32_t heap_lock = arch_heap_lock();
+    uint32_t lock = arch_lock();
+    for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
+    {
+        struct thread *t = &threads[slot];
+        if (t->state == THREAD_UNUSED && !t->on_core && t->arena_owned)
+        {
+            freed[count++] = heap_release(t);
+        }
+    }
+
+    arch_unlock(lock);
+    arch_heap_unlock(heap_lock);
+    for (unsigned i = 0; i < count; i++)
+    {
+        free(freed[i]);
+    }
+}
+
+static void *kernel_malloc_impl(size_t size)
+{
+    free_ended_stacks();
+    uint32_t heap_lock = arch_heap_lock();
+    uint32_t lock = arch_lock();
+    void *memory = heap_allocate(self(), size);
+    arch_unlock(lock);
+    arch_heap_unlock(heap_lock);
+    return memory;
 }
 
 void *kernel_malloc(size_t size)
 {
-    free_ended_stacks();
-    return heap_take(size, false);
+    return (void *)(arch_privileged() ? (uintptr_t)kernel_malloc_impl(size) : CALL(MALLOC, size, 0, 0));
 }
 
-void kernel_heap_info(struct heap_info *info)
+static void kernel_heap_info_impl(struct heap_info *info)
 {
     free_ended_stacks();
 
@@ -699,62 +1364,230 @@ void kernel_heap_info(struct heap_info *info)
     info->used = heap_used;
     info->peak = heap_peak;
     info->stacks = heap_stack_bytes;
-    info->quarantined = heap_quarantined;
+    info->quarantined = 0;
+    info->arena_bytes = arena_bytes;
+    sample_kernel_stack(arch_core());
+    info->kernel_stack_size = 0;
+    info->kernel_stack_peak = 0;
+    for (unsigned core = 0; core < KERNEL_CORES; core++)
+    {
+        uint32_t size, used;
+        arch_kernel_stack_info(core, &size, &used);
+        info->kernel_stack_size += size;
+        info->kernel_stack_peak += kernel_stack_peak[core];
+    }
+
     arch_unlock(lock);
     info->dmesg_bytes = sizeof dmesg_ring_buffer;
-    info->size = arch_heap_size();
+    info->arena_size = KERNEL_ARENA_SIZE;
+    info->shared_size = sizeof shared_memory - KERNEL_SHARED_RESERVED_SIZE;
+    info->size = KERNEL_MAX_PROCESSES * KERNEL_ARENA_SIZE;
 }
 
-struct thread *thread_create_sized(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
+void kernel_heap_info(struct heap_info *info)
 {
-    if (stack_size < MIN_STACK_SIZE)
+    if (arch_privileged())
     {
-        stack_size = MIN_STACK_SIZE;
+        kernel_heap_info_impl(info);
     }
 
-    stack_size = (stack_size + 7) & ~(size_t)7; // the CPU needs the top of a stack 8-byte aligned
-
-    // The stack is taken and filled before locking, so that the lock is only
-    // held for the quick part.
-    free_ended_stacks();
-    uint8_t *stack = heap_take(stack_size, true);
-    if (stack == NULL)
+    else
     {
-        return NULL;
+        CALL(HEAP_INFO, info, 0, 0);
     }
-    memset(stack, STACK_FILL, stack_size);
+}
 
-    // Locked while searching and filling the table: otherwise another thread
-    // could claim the same slot, or a scheduler could see a slot that is only
-    // half set up. A slot whose last thread is still on a core is not free
-    // yet, because that thread is still using its stack.
-    uint32_t lock = arch_lock();
-    struct thread *available = NULL;
-    unsigned free_slots = 0;
+static struct thread *available_process(void)
+{
     for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
     {
         struct thread *t = &threads[slot];
         if (t->state == THREAD_UNUSED && !t->on_core)
         {
-            if (!available)
-                available = t;
-            free_slots++;
+            return t;
         }
     }
 
-    if (available)
-    {
-        void *old_stack = available->stack_limit;
-        init_thread(available, name, stack, stack_size, entry, arg);
-        arch_unlock(lock);
-        arch_wake_cores();
-        kernel_free(old_stack);
-        return available;
-    }
-    arch_unlock(lock);
-
-    kernel_free(stack);
     return NULL;
+}
+
+static struct thread *create_process(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size, uint32_t *id, bool service)
+{
+    if (id)
+    {
+        *id = 0;
+    }
+
+    if (name == NULL || entry == NULL)
+    {
+        return NULL;
+    }
+
+    if (stack_size < MIN_STACK_SIZE)
+    {
+        stack_size = MIN_STACK_SIZE;
+    }
+
+    if (stack_size > KERNEL_ARENA_SIZE - KERNEL_ARENA_GUARD)
+    {
+        return NULL;
+    }
+
+    stack_size = (stack_size + 31) & ~(size_t)31;
+    if (stack_size > KERNEL_ARENA_SIZE - KERNEL_ARENA_GUARD)
+    {
+        return NULL;
+    }
+
+    size_t capacity = KERNEL_ARENA_SIZE - KERNEL_ARENA_GUARD - stack_size;
+    if (heap_size > capacity)
+    {
+        return NULL;
+    }
+
+    if (heap_size)
+    {
+        if (heap_size > capacity - 31)
+        {
+            heap_size = capacity;
+        }
+
+        else
+        {
+            heap_size = (heap_size + 31) & ~(size_t)31;
+        }
+    }
+
+    else
+    {
+        heap_size = capacity;
+    }
+
+    free_ended_stacks();
+
+    // Locked while searching and filling the table: otherwise another thread
+    // could claim the same slot, or a scheduler could see a slot that is only
+    // half set up. A slot whose last thread is still on a core is not free
+    // yet, because that thread is still using its stack.
+    uint32_t heap_lock = arch_heap_lock();
+    uint32_t lock = arch_lock();
+    struct thread *available = available_process();
+    if (!available || (self() && self()->cancel_pending))
+    {
+        arch_unlock(lock);
+        arch_heap_unlock(heap_lock);
+        return NULL;
+    }
+
+    arch_unlock(lock);
+    arch_heap_unlock(heap_lock);
+
+    // Keep allocator metadata outside the arena and its unmapped guard.
+    void *allocation = malloc(KERNEL_ARENA_SIZE + 2 * KERNEL_ARENA_GUARD - 1);
+    if (!allocation)
+    {
+        return NULL;
+    }
+
+    uint8_t *arena = (uint8_t *)(((uintptr_t)allocation + 2 * KERNEL_ARENA_GUARD - 1) & ~(uintptr_t)31);
+    heap_lock = arch_heap_lock();
+    lock = arch_lock();
+    available = available_process();
+    if (!available || (self() && self()->cancel_pending))
+    {
+        arch_unlock(lock);
+        arch_heap_unlock(heap_lock);
+        free(allocation);
+        return NULL;
+    }
+
+    void *old_allocation = available->arena_owned ? heap_release(available) : NULL;
+    uint8_t *stack = arena + KERNEL_ARENA_GUARD;
+    memset(arena, 0, KERNEL_ARENA_SIZE);
+    memset(stack, STACK_FILL, stack_size);
+    init_thread(available, name, stack, stack_size, entry, arg);
+    available->privileged = service;
+    available->arena_owned = true;
+    available->arena = arena;
+    available->arena_allocation = allocation;
+    available->heap_start = stack + stack_size;
+    available->heap_size = heap_size;
+    arena_bytes += KERNEL_ARENA_SIZE;
+    heap_stack_bytes += stack_size;
+    heap_used += stack_size;
+    if (heap_used > heap_peak)
+    {
+        heap_peak = heap_used;
+    }
+
+    if (id)
+    {
+        *id = available->id;
+    }
+
+    arch_unlock(lock);
+    arch_heap_unlock(heap_lock);
+    if (old_allocation)
+    {
+        free(old_allocation);
+    }
+
+    arch_wake_cores();
+    return available;
+}
+
+static uint32_t process_create_impl(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size)
+{
+    uint32_t id;
+    if (!arch_flash_contains((uintptr_t)entry, 1) ||
+        (arg && !arch_flash_contains((uintptr_t)arg, 1) &&
+         !range_contains((uintptr_t)shared_memory, sizeof shared_memory, (uintptr_t)arg, 1)))
+    {
+        return 0;
+    }
+
+    create_process(name, entry, arg, stack_size, heap_size, &id, false);
+    return id;
+}
+
+uint32_t kernel_service_create(const char *name, process_entry_t entry, void *arg, size_t stack_size)
+{
+    if (!arch_privileged())
+    {
+        return 0;
+    }
+
+    uint32_t id;
+    create_process(name, entry, arg, stack_size, 0, &id, true);
+    return id;
+}
+
+uint32_t process_create_sized(const char *name, process_entry_t entry, void *arg, size_t stack_size)
+{
+    return process_create_with_heap(name, entry, arg, stack_size, 0);
+}
+
+uint32_t process_create_with_heap(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size)
+{
+    if (arch_privileged())
+    {
+        return process_create_impl(name, entry, arg, stack_size, heap_size);
+    }
+
+    struct process_create_args args = {name, entry, arg, stack_size, heap_size};
+    return CALL(CREATE, &args, 0, 0);
+}
+
+uint32_t process_create(const char *name, process_entry_t entry, void *arg)
+{
+    return process_create_sized(name, entry, arg, KERNEL_STACK_SIZE);
+}
+
+// The parked processes still consume raw pointers. They must be adapted before
+// they can run as processes; never expose these pointers to unprivileged code.
+struct thread *thread_create_sized(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
+{
+    return arch_privileged() ? create_process(name, entry, arg, stack_size, 0, NULL, false) : NULL;
 }
 
 struct thread *thread_create(const char *name, thread_entry_t entry, void *arg)
@@ -773,23 +1606,34 @@ static uint32_t stack_peak(const uint8_t *bottom, uint32_t size)
         uint32_t word;
         memcpy(&word, bottom + untouched, sizeof word);
         if (word != fill)
+        {
             break;
+        }
+
         untouched += sizeof word;
     }
+
     while (untouched < size && bottom[untouched] == STACK_FILL)
     {
         untouched++;
     }
+
     return size - untouched;
 }
 
-unsigned kernel_thread_info(struct thread_info *info, unsigned max)
+static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
 {
-    const uint8_t *stack_bottom[KERNEL_MAX_THREAD_INFO];
+    const uint8_t *stack_bottom[KERNEL_MAX_PROCESS_INFO];
     unsigned count = 0;
 
+    if (max > KERNEL_MAX_PROCESS_INFO)
+    {
+        max = KERNEL_MAX_PROCESS_INFO;
+    }
+
     // Stack blocks must not be freed or reused while we scan them below.
-    kernel_mutex_lock(&heap_mutex);
+    uint32_t heap_lock = arch_heap_lock();
+    kernel_mutex_lock_impl(&heap_mutex);
     // Locked so that the whole snapshot is of one instant
     uint32_t lock = arch_lock();
     uint32_t now = arch_micros();
@@ -800,32 +1644,45 @@ unsigned kernel_thread_info(struct thread_info *info, unsigned max)
         {
             continue;
         }
+
         info[count].id = t->id;
-        info[count].name = t->name;
+        copy_process_name(info[count].name_storage, t->name);
+        info[count].name = info[count].name_storage;
         info[count].idle = i >= KERNEL_MAX_THREADS;
         info[count].state = t->state;
         info[count].running = t->on_core;
         info[count].cancel_requested = t->cancel_requested;
         info[count].core = t->last_core;
         info[count].cpu_us = t->cpu_us;
+        memcpy(info[count].cpu_us_core, t->cpu_us_core, sizeof info[count].cpu_us_core);
         info[count].cpu_wait_us = 0;
         info[count].age_us = (uptime_ticks - t->created_tick) * KERNEL_TICK_MS * 1000;
         if (!info[count].idle)
         {
             info[count].cpu_wait_us = t->cpu_wait_us;
             if (t->state == THREAD_READY && !t->on_core && t->ready_waiting)
+            {
                 info[count].cpu_wait_us += (uint32_t)(now - t->ready_since);
+            }
         }
+
         if (t->on_core)
         {
             // Include the turn it is in the middle of
-            info[count].cpu_us += (uint32_t)(now - t->run_start);
+            uint32_t elapsed = (uint32_t)(now - t->run_start);
+            info[count].cpu_us += elapsed;
+            if (t->last_core >= 0 && t->last_core < KERNEL_CORES)
+            {
+                info[count].cpu_us_core[t->last_core] += elapsed;
+            }
         }
+
         info[count].heap_bytes = t->heap_bytes;
         info[count].stack_size = t->stack_size;
         stack_bottom[count] = t->stack_limit;
         count++;
     }
+
     arch_unlock(lock);
 
     // Searching the stacks takes a while, so it is done after releasing the
@@ -834,15 +1691,40 @@ unsigned kernel_thread_info(struct thread_info *info, unsigned max)
     {
         info[i].stack_peak = stack_peak(stack_bottom[i], info[i].stack_size);
     }
-    kernel_mutex_unlock(&heap_mutex);
+
+    kernel_mutex_unlock_impl(&heap_mutex);
+    arch_heap_unlock(heap_lock);
     heap_operation_end();
     return count;
 }
 
-void kernel_cpu_info(struct cpu_info *info)
+unsigned kernel_process_info(process_info_t *info, unsigned max)
+{
+    if (arch_privileged())
+    {
+        return kernel_process_info_impl(info, max);
+    }
+
+    return CALL(PROCESS_INFO, info, max, 0);
+}
+
+static void kernel_cpu_info_impl(struct cpu_info *info)
 {
     arch_cpu_info(info);
     info->cores = KERNEL_CORES;
+}
+
+void kernel_cpu_info(struct cpu_info *info)
+{
+    if (arch_privileged())
+    {
+        kernel_cpu_info_impl(info);
+    }
+
+    else
+    {
+        CALL(CPU_INFO, info, 0, 0);
+    }
 }
 
 // Copy bytes into the ring, starting at a position. The ring has no end: a
@@ -884,10 +1766,11 @@ static size_t length_up_to(const char *text, size_t limit)
     {
         length++;
     }
+
     return length;
 }
 
-void kernel_message_text(const char *category, enum severity severity, const char *message)
+static void kernel_message_text_impl(const char *category, enum severity severity, const char *message)
 {
     size_t category_length = length_up_to(category, KERNEL_MESSAGE_CATEGORY_SIZE - 1);
     size_t text_length = length_up_to(message, KERNEL_MESSAGE_TEXT_SIZE - 1);
@@ -914,12 +1797,25 @@ void kernel_message_text(const char *category, enum severity severity, const cha
     ring_write(dmesg_end + sizeof header + category_length, message, text_length);
     dmesg_end += header.size;
 
-    if (!started)
+    bool boot_output = !started;
+    arch_unlock(lock);
+    if (boot_output)
     {
         printf("%s\n", message);
     }
+}
 
-    arch_unlock(lock);
+void kernel_message_text(const char *category, enum severity severity, const char *message)
+{
+    if (arch_privileged())
+    {
+        kernel_message_text_impl(category, severity, message);
+    }
+
+    else
+    {
+        CALL(MESSAGE_TEXT, category, severity, message);
+    }
 }
 
 void kernel_messagev(const char *category, enum severity severity, const char *format, va_list args)
@@ -943,13 +1839,14 @@ void kernel_message(const char *category, enum severity severity, const char *fo
     va_end(args);
 }
 
-bool kernel_message_read(uint64_t *position, struct message_info *info)
+static bool kernel_message_read_impl(uint64_t *position, struct message_info *info)
 {
     uint32_t lock = arch_lock();
     if (*position < dmesg_start)
     {
         *position = dmesg_start; // the message that was here has been overwritten
     }
+
     bool found = *position < dmesg_end;
     if (found)
     {
@@ -966,29 +1863,60 @@ bool kernel_message_read(uint64_t *position, struct message_info *info)
 
         *position += header.size;
     }
+
     arch_unlock(lock);
     return found;
 }
 
+bool kernel_message_read(uint64_t *position, struct message_info *info)
+{
+    return arch_privileged() ? kernel_message_read_impl(position, info) : CALL(MESSAGE_READ, position, info, 0);
+}
+
 uint32_t kernel_ticks(void)
 {
-    return ticks;
+    return arch_privileged() ? ticks : CALL(TICKS, 0, 0, 0);
 }
 
 uint32_t kernel_idle_ticks(unsigned core)
 {
-    return idle_ticks[core];
+    if (!arch_privileged())
+    {
+        return CALL(IDLE_TICKS, core, 0, 0);
+    }
+
+    return core < KERNEL_CORES ? idle_ticks[core] : 0;
+}
+
+static void kernel_load_info_impl(struct kernel_load *info)
+{
+    uint32_t lock = arch_lock();
+    info->ticks = ticks;
+    uint32_t now = arch_micros();
+    for (unsigned core = 0; core < KERNEL_CORES; core++)
+    {
+        info->idle[core] = idle_ticks[core];
+        info->idle_us[core] = idle[core].cpu_us;
+        if (kernel_current[core] == &idle[core])
+        {
+            info->idle_us[core] += (uint32_t)(now - idle[core].run_start);
+        }
+    }
+
+    arch_unlock(lock);
 }
 
 void kernel_load_info(struct kernel_load *info)
 {
-    uint32_t lock = arch_lock();
-    info->ticks = ticks;
-    for (unsigned core = 0; core < KERNEL_CORES; core++)
+    if (arch_privileged())
     {
-        info->idle[core] = idle_ticks[core];
+        kernel_load_info_impl(info);
     }
-    arch_unlock(lock);
+
+    else
+    {
+        CALL(LOAD_INFO, info, 0, 0);
+    }
 }
 
 // Called from each core's timer interrupt, once every KERNEL_TICK_MS.
@@ -997,6 +1925,7 @@ void kernel_tick(void)
     bool woke = false;
     uint32_t lock = arch_lock();
     unsigned core = arch_core();
+    sample_kernel_stack(core);
     if (kernel_current[core] == &idle[core])
     {
         idle_ticks[core]++;
@@ -1015,7 +1944,10 @@ void kernel_tick(void)
             if (t->state == THREAD_SLEEPING && (int32_t)(ticks - t->wake_tick) >= 0)
             {
                 if (!woke)
+                {
                     now = arch_micros();
+                }
+
                 ready(t, now);
                 woke = true;
             }
@@ -1045,28 +1977,39 @@ struct thread *kernel_pick_next(void)
 {
     uint32_t lock = arch_lock();
     unsigned core = arch_core();
+    sample_kernel_stack(core);
     uint32_t now = arch_micros();
     struct thread *next = &idle[core];
+    char overflow_name[KERNEL_PROCESS_NAME_SIZE];
+    uint32_t overflow_id = 0;
+    bool woke = false;
 
     if (kernel_current[core] != NULL)
     {
+        struct thread *outgoing = kernel_current[core];
         // Charge the outgoing thread for the turn it has just had
-        kernel_current[core]->cpu_us += (uint32_t)(now - kernel_current[core]->run_start);
-        kernel_current[core]->on_core = false;
-        if (kernel_current[core] != &idle[core] && kernel_current[core]->state == THREAD_READY)
-            ready(kernel_current[core], now);
-
-        if (kernel_current[core]->state == THREAD_EXITING)
+        uint32_t elapsed = (uint32_t)(now - outgoing->run_start);
+        outgoing->cpu_us += elapsed;
+        outgoing->cpu_us_core[core] += elapsed;
+        outgoing->on_core = false;
+        if (outgoing != &idle[core] && outgoing->state == THREAD_READY)
         {
-            kernel_current[core]->state = THREAD_UNUSED;
+            ready(outgoing, now);
         }
 
-        // A thread that has overflowed its stack never runs again, and its
-        // slot is never reused, since the stack around it can't be trusted.
-        if (stack_overflowed(kernel_current[core]))
+        if (outgoing->state == THREAD_EXITING)
         {
-            kernel_current[core]->state = THREAD_OVERFLOWED;
-            kernel_current[core]->ready_waiting = false;
+            outgoing->state = THREAD_UNUSED;
+            release_process_mutexes(outgoing);
+        }
+
+        if (outgoing->state != THREAD_UNUSED && outgoing != &idle[core] && stack_overflowed(outgoing))
+        {
+            copy_process_name(overflow_name, outgoing->name);
+            overflow_id = outgoing->id;
+            outgoing->state = THREAD_UNUSED;
+            outgoing->ready_waiting = false;
+            woke = release_process_mutexes(outgoing);
         }
     }
 
@@ -1086,11 +2029,800 @@ struct thread *kernel_pick_next(void)
     next->last_core = (int)core;
     next->run_start = now;
     kernel_current[core] = next;
+    arch_set_privilege(next->privileged);
+    if (next->arena_owned)
+    {
+        arch_set_process_memory((uintptr_t)next->stack_limit, next->stack_size,
+                                (uintptr_t)next->heap_start, next->heap_size);
+    }
+
+    else
+    {
+        arch_set_process_memory(0, 0, 0, 0);
+    }
+
     arch_unlock(lock);
+    if (overflow_id)
+    {
+        report_process_fault(overflow_name, overflow_id, 0, 0, 0, 0, "Stack Overflow");
+        if (woke)
+        {
+            arch_wake_cores();
+        }
+    }
+
     return next;
+}
+
+static const char *fault_reason(const struct thread *t, uint32_t cfsr, uint32_t address, unsigned kind)
+{
+    if (cfsr & FAULT_CFSR_DIVBYZERO)
+    {
+        return "Divide by Zero";
+    }
+
+    if ((cfsr & FAULT_CFSR_STKOF) ||
+        ((kind == 1 || kind == 3) && (cfsr & (FAULT_CFSR_MUNSTKERR | FAULT_CFSR_MSTKERR))))
+    {
+        return "Stack Overflow";
+    }
+
+    if ((kind == 1 || kind == 3) && (cfsr & FAULT_CFSR_MMARVALID) && t->arena &&
+        (uint32_t)(address - (uint32_t)(uintptr_t)t->arena) < KERNEL_ARENA_GUARD)
+    {
+        return "Stack Overflow";
+    }
+
+    if ((kind == 1 || kind == 3) && (cfsr & (FAULT_CFSR_IACCVIOL | FAULT_CFSR_DACCVIOL)))
+    {
+        return "Segmentation Fault";
+    }
+
+    return NULL;
+}
+
+static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason)
+{
+    char message[160];
+    if (kind)
+    {
+        const char *fault = kind == 1 ? "MemManage" : kind == 2 ? "UsageFault"
+                                                                : "HardFault";
+        snprintf(message, sizeof message, "%s (pid %lu): %s CFSR=%08lx PC=%08lx addr=%08lx%s%s",
+                 name, (unsigned long)id, fault, (unsigned long)cfsr, (unsigned long)pc, (unsigned long)address,
+                 reason ? "; " : "", reason ? reason : "");
+    }
+
+    else
+    {
+        snprintf(message, sizeof message, "%s (pid %lu): memory protection fault%s%s",
+                 name, (unsigned long)id, reason ? "; " : "", reason ? reason : "");
+    }
+
+    kernel_message_text_impl("process", SEVERITY_ERROR, message);
+    size_t length = strlen(message);
+    if (length + 1 < sizeof message)
+    {
+        message[length++] = '\n';
+        message[length] = '\0';
+    }
+
+    console_queue(message, length);
+}
+
+bool kernel_process_fault_details(uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind)
+{
+    uint32_t lock = arch_lock();
+    struct thread *t = self();
+    if (!t || t->privileged || !t->arena_owned)
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    char name_storage[KERNEL_PROCESS_NAME_SIZE];
+    copy_process_name(name_storage, t->name);
+    uint32_t id = t->id;
+    const char *reason = fault_reason(t, cfsr, address, kind);
+    arch_unlock(lock);
+    report_process_fault(name_storage, id, cfsr, address, pc, kind, reason);
+
+    lock = arch_lock();
+    t->state = THREAD_UNUSED;
+    t->ready_waiting = false;
+    bool woke = release_process_mutexes(t);
+    arch_unlock(lock);
+    if (woke)
+    {
+        arch_wake_cores();
+    }
+
+    arch_pend_switch();
+    return true;
+}
+
+bool kernel_process_fault(void)
+{
+    return kernel_process_fault_details(0, 0, 0, 0);
 }
 
 bool kernel_started(void)
 {
-    return started;
+    return arch_privileged() ? started : CALL(STARTED, 0, 0, 0);
+}
+
+void *process_storage(void)
+{
+    if (!arch_privileged())
+    {
+        return (void *)CALL(STORAGE_GET, 0, 0, 0);
+    }
+
+    uint32_t lock = arch_lock();
+    struct thread *t = self();
+    void *storage = t ? t->storage : NULL;
+    arch_unlock(lock);
+    return storage;
+}
+
+void process_set_storage(void *storage)
+{
+    if (!arch_privileged())
+    {
+        CALL(STORAGE_SET, storage, 0, 0);
+        return;
+    }
+
+    uint32_t lock = arch_lock();
+    struct thread *t = self();
+    if (t)
+    {
+        t->storage = storage;
+    }
+
+    arch_unlock(lock);
+}
+
+static bool shared_key_valid(const char *key)
+{
+    if (!key || !key[0])
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < SHARED_KEY_SIZE; i++)
+    {
+        unsigned char character = (unsigned char)key[i];
+        if (!character)
+        {
+            return true;
+        }
+
+        if (character < 0x20 || character > 0x7e)
+        {
+            return false;
+        }
+    }
+
+    return false;
+}
+
+static size_t shared_entry_size(const struct shared_memory_value *entry)
+{
+    return SHARED_VALUE_HEADER_SIZE + entry->max_len;
+}
+
+static struct shared_memory_value *shared_entry_at(size_t offset)
+{
+    return (struct shared_memory_value *)(shared_pool + offset);
+}
+
+static struct shared_memory_value *shared_find(const char *key)
+{
+    size_t offset = 0;
+    while (offset < shared_pool_used)
+    {
+        struct shared_memory_value *entry = shared_entry_at(offset);
+        if (strcmp(entry->key, key) == 0)
+        {
+            return entry;
+        }
+
+        offset += shared_entry_size(entry);
+    }
+
+    return NULL;
+}
+
+static struct shared_memory_value *shared_at_index(uint32_t index)
+{
+    size_t offset = 0;
+    for (uint32_t i = 0; offset < shared_pool_used; i++)
+    {
+        struct shared_memory_value *entry = shared_entry_at(offset);
+        if (i == index)
+        {
+            return entry;
+        }
+
+        offset += shared_entry_size(entry);
+    }
+
+    return NULL;
+}
+
+static enum shared_status shared_register_impl(const char *key, enum shared_type type, size_t max_len)
+{
+    if (!shared_key_valid(key) || type < SHARED_TYPE_BOOL || type > SHARED_TYPE_BYTES)
+    {
+        return SHARED_INVALID;
+    }
+
+    size_t fixed = shared_type_size(type);
+    if (fixed)
+    {
+        if (max_len && max_len != fixed)
+        {
+            return SHARED_TYPE_MISMATCH;
+        }
+
+        max_len = fixed;
+    }
+
+    else if (!max_len || max_len > SHARED_VALUE_MAX_SIZE)
+    {
+        return SHARED_TOO_LARGE;
+    }
+
+    uint32_t lock = arch_lock();
+    struct shared_memory_value *entry = shared_find(key);
+    if (entry)
+    {
+        enum shared_status status = entry->type == type && entry->max_len == max_len ? SHARED_OK : SHARED_EXISTS;
+        arch_unlock(lock);
+        return status;
+    }
+
+    size_t size = SHARED_VALUE_HEADER_SIZE + max_len;
+    if (size > sizeof shared_pool - shared_pool_used || shared_pool_count > UINT8_MAX)
+    {
+        arch_unlock(lock);
+        return SHARED_FULL;
+    }
+
+    entry = shared_entry_at(shared_pool_used);
+    memset(entry, 0, size);
+    size_t length = strlen(key);
+    memcpy(entry->key, key, length + 1);
+    entry->type = (uint8_t)type;
+    entry->max_len = (uint16_t)max_len;
+    entry->index = (uint8_t)shared_pool_count;
+    shared_pool_used += size;
+    shared_pool_count++;
+    arch_unlock(lock);
+    return SHARED_OK;
+}
+
+enum shared_status shared_register_result(const char *key, enum shared_type type, size_t max_len)
+{
+    return arch_privileged() ? shared_register_impl(key, type, max_len) : CALL(SHARED_REGISTER, key, type, max_len);
+}
+
+static enum shared_status shared_publish_impl(const char *key, const void *value, size_t len)
+{
+    if (!shared_key_valid(key) || (len && !value))
+    {
+        return SHARED_INVALID;
+    }
+
+    if (len > SHARED_VALUE_MAX_SIZE)
+    {
+        return SHARED_TOO_LARGE;
+    }
+
+    uint32_t lock = arch_lock();
+    struct shared_memory_value *entry = shared_find(key);
+    if (!entry)
+    {
+        arch_unlock(lock);
+        return SHARED_NOT_FOUND;
+    }
+
+    size_t fixed = shared_type_size((enum shared_type)entry->type);
+    if ((fixed && len != fixed) || (!fixed && len > entry->max_len))
+    {
+        arch_unlock(lock);
+        return fixed ? SHARED_TYPE_MISMATCH : SHARED_TOO_LARGE;
+    }
+
+    if (len)
+    {
+        memcpy(entry->value, value, len);
+    }
+
+    entry->len = (uint16_t)len;
+    entry->timestamp = uptime_ticks * KERNEL_TICK_MS * 1000;
+    if (entry->count < UINT32_MAX)
+    {
+        entry->count++;
+    }
+
+    arch_unlock(lock);
+    return SHARED_OK;
+}
+
+enum shared_status shared_publish_result(const char *key, const void *value, size_t len)
+{
+    return arch_privileged() ? shared_publish_impl(key, value, len) : CALL(SHARED_PUBLISH, key, value, len);
+}
+
+static enum shared_status shared_copy(const struct shared_memory_value *entry, struct shared_memory_value *out, size_t capacity)
+{
+    if (!entry)
+    {
+        return SHARED_NOT_FOUND;
+    }
+
+    if (!out)
+    {
+        return SHARED_INVALID;
+    }
+
+    if (capacity < SHARED_VALUE_HEADER_SIZE)
+    {
+        return SHARED_TOO_SMALL;
+    }
+
+    memcpy(out, entry, SHARED_VALUE_HEADER_SIZE);
+    if (capacity - SHARED_VALUE_HEADER_SIZE < entry->len)
+    {
+        return SHARED_TOO_SMALL;
+    }
+
+    if (entry->len)
+    {
+        memcpy(out->value, entry->value, entry->len);
+    }
+
+    return SHARED_OK;
+}
+
+static enum shared_status shared_read_impl(const char *key, struct shared_memory_value *out, size_t capacity)
+{
+    if (!shared_key_valid(key))
+    {
+        return SHARED_INVALID;
+    }
+
+    uint32_t lock = arch_lock();
+    enum shared_status status = shared_copy(shared_find(key), out, capacity);
+    arch_unlock(lock);
+    return status;
+}
+
+enum shared_status shared_read_result(const char *key, struct shared_memory_value *out, size_t capacity)
+{
+    return arch_privileged() ? shared_read_impl(key, out, capacity) : CALL(SHARED_READ, key, out, capacity);
+}
+
+static enum shared_status shared_snapshot_impl(uint32_t index, struct shared_memory_value *out, size_t capacity)
+{
+    uint32_t lock = arch_lock();
+    enum shared_status status = shared_copy(shared_at_index(index), out, capacity);
+    arch_unlock(lock);
+    return status;
+}
+
+enum shared_status shared_snapshot_result(uint32_t index, struct shared_memory_value *out, size_t capacity)
+{
+    return arch_privileged() ? shared_snapshot_impl(index, out, capacity) : CALL(SHARED_SNAPSHOT, index, out, capacity);
+}
+
+static enum shared_status shared_info_impl(struct shared_pool_info *info)
+{
+    if (!info)
+    {
+        return SHARED_INVALID;
+    }
+
+    uint32_t lock = arch_lock();
+    *info = (struct shared_pool_info){
+        .capacity = SHARED_POOL_SIZE,
+        .used = shared_pool_used,
+        .count = shared_pool_count,
+        .now_us = uptime_ticks * KERNEL_TICK_MS * 1000,
+    };
+    arch_unlock(lock);
+    return SHARED_OK;
+}
+
+enum shared_status shared_info_result(struct shared_pool_info *info)
+{
+    return arch_privileged() ? shared_info_impl(info) : CALL(SHARED_INFO, info, 0, 0);
+}
+
+uint32_t shared_count(void)
+{
+    if (!arch_privileged())
+    {
+        return CALL(SHARED_COUNT, 0, 0, 0);
+    }
+
+    uint32_t lock = arch_lock();
+    uint32_t count = shared_pool_count;
+    arch_unlock(lock);
+    return count;
+}
+
+void *kernel_shared_memory(size_t *size)
+{
+    if (!size)
+    {
+        return shared_memory + KERNEL_SHARED_RESERVED_SIZE;
+    }
+
+    if (!arch_privileged())
+    {
+        return (void *)CALL(SHARED_MEMORY, size, 0, 0);
+    }
+
+    *size = sizeof shared_memory - KERNEL_SHARED_RESERVED_SIZE;
+    return shared_memory + KERNEL_SHARED_RESERVED_SIZE;
+}
+
+void *kernel_shared_region(size_t *size)
+{
+    if (size)
+    {
+        *size = sizeof shared_memory;
+    }
+
+    return shared_memory;
+}
+
+static size_t console_queue(const char *text, size_t size)
+{
+    size_t queued = 0;
+    uint32_t lock = arch_lock();
+    while (queued < size)
+    {
+        size_t next = (console_tail + 1) % sizeof console_output;
+        if (next == console_head)
+        {
+            break;
+        }
+
+        console_output[console_tail] = text[queued++];
+        console_tail = next;
+    }
+
+    arch_unlock(lock);
+    return queued;
+}
+
+void kernel_console_write(const char *text)
+{
+    if (!text)
+    {
+        return;
+    }
+
+    if (arch_privileged())
+    {
+        printf("%s", text);
+        return;
+    }
+
+    size_t length = length_up_to(text, 512);
+    while (length)
+    {
+        size_t queued = CALL(CONSOLE_WRITE, text, length, 0);
+        if (queued == CONSOLE_INVALID)
+        {
+            return;
+        }
+
+        if (!queued)
+        {
+            thread_yield();
+            continue;
+        }
+
+        text += queued;
+        length -= queued;
+    }
+}
+
+// Keep the buffer off unprivileged stacks; do not let the compiler hoist it into the check.
+static __attribute__((noinline)) void kernel_console_drain_impl(void)
+{
+    char output[256];
+    for (unsigned pass = 0; pass < sizeof console_output / sizeof output; pass++)
+    {
+        uint32_t lock = arch_lock();
+        size_t length = 0;
+        while (console_head != console_tail && length < sizeof output)
+        {
+            output[length++] = console_output[console_head];
+            console_head = (console_head + 1) % sizeof console_output;
+        }
+
+        arch_unlock(lock);
+        if (!length)
+        {
+            return;
+        }
+
+        fwrite(output, 1, length, stdout);
+    }
+}
+
+void kernel_console_drain(void)
+{
+    if (arch_privileged())
+    {
+        kernel_console_drain_impl();
+    }
+}
+
+void kernel_usbboot(void)
+{
+    if (arch_privileged())
+    {
+        arch_usbboot();
+    }
+
+    else
+    {
+        CALL(USBBOOT, 0, 0, 0);
+    }
+
+    panic("usbboot returned");
+}
+
+// Called in SVC handler mode. Blocking operations make a single attempt and
+// return to Thread mode; the caller retries after PendSV has switched away.
+static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr_t b, uintptr_t c)
+{
+    struct thread *caller = self();
+    switch (number)
+    {
+    case KERNEL_SYSCALL_CREATE:
+        if (a && process_writable(caller, a, sizeof(struct process_create_args)))
+        {
+            const struct process_create_args *args = (const struct process_create_args *)a;
+            if (process_string(caller, args->name, KERNEL_PROCESS_NAME_SIZE, false) &&
+                arch_flash_contains((uintptr_t)args->entry, 1) &&
+                (!args->arg || arch_flash_contains((uintptr_t)args->arg, 1) ||
+                 range_contains((uintptr_t)shared_memory, sizeof shared_memory, (uintptr_t)args->arg, 1)))
+            {
+                return process_create_impl(args->name, args->entry, args->arg, args->stack_size, args->heap_size);
+            }
+        }
+
+        break;
+    case KERNEL_SYSCALL_EXIT:
+        process_exit_impl();
+        break;
+    case KERNEL_SYSCALL_KILL:
+        return process_kill_impl(a);
+    case KERNEL_SYSCALL_CANCEL:
+        return process_cancel_impl(a);
+    case KERNEL_SYSCALL_CANCELLED:
+        return process_cancelled_impl();
+    case KERNEL_SYSCALL_CANCEL_REQUESTED:
+        return process_cancel_requested_impl(a);
+    case KERNEL_SYSCALL_EXISTS:
+        return process_exists_impl(a);
+    case KERNEL_SYSCALL_CURRENT_ID:
+        return process_current_id_impl();
+    case KERNEL_SYSCALL_IS_IDLE:
+        return kernel_is_idle_impl(a);
+    case KERNEL_SYSCALL_SERVICE:
+        return kernel_process_service(a);
+    case KERNEL_SYSCALL_YIELD:
+        arch_pend_switch();
+        break;
+    case KERNEL_SYSCALL_SLEEP:
+        thread_sleep_impl(a);
+        break;
+    case KERNEL_SYSCALL_MUTEX_LOCK:
+        if (!a || !process_writable(caller, a, sizeof(struct kernel_mutex)))
+        {
+            return 2;
+        }
+
+        return syscall_mutex_lock((struct kernel_mutex *)a, false);
+    case KERNEL_SYSCALL_MUTEX_TRY_LOCK:
+        return a && process_writable(caller, a, sizeof(struct kernel_mutex)) &&
+               kernel_mutex_try_lock_impl((struct kernel_mutex *)a);
+    case KERNEL_SYSCALL_MUTEX_LOCK_CANCELABLE:
+        if (!a || !process_writable(caller, a, sizeof(struct kernel_mutex)))
+        {
+            return 2;
+        }
+
+        if (syscall_mutex_lock((struct kernel_mutex *)a, true))
+        {
+            return ((struct kernel_mutex *)a)->owner == self() ? 1 : 2;
+        }
+
+        return 0;
+    case KERNEL_SYSCALL_MUTEX_UNLOCK:
+        if (a && process_writable(caller, a, sizeof(struct kernel_mutex)))
+        {
+            kernel_mutex_unlock_impl((struct kernel_mutex *)a);
+        }
+
+        break;
+    case KERNEL_SYSCALL_SEMAPHORE_WAIT:
+    case KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE:
+        if (a && process_writable(caller, a, sizeof(struct kernel_semaphore)))
+        {
+            return syscall_semaphore_wait((struct kernel_semaphore *)a, number == KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE);
+        }
+
+        return 2;
+    case KERNEL_SYSCALL_SEMAPHORE_TRY_WAIT:
+        return a && process_writable(caller, a, sizeof(struct kernel_semaphore)) &&
+               kernel_semaphore_try_wait_impl((struct kernel_semaphore *)a);
+    case KERNEL_SYSCALL_SEMAPHORE_SIGNAL:
+        if (a && process_writable(caller, a, sizeof(struct kernel_semaphore)))
+        {
+            kernel_semaphore_signal_impl((struct kernel_semaphore *)a);
+        }
+
+        break;
+    case KERNEL_SYSCALL_PROCESS_INFO:
+        if (a)
+        {
+            if (b > KERNEL_MAX_PROCESS_INFO)
+            {
+                b = KERNEL_MAX_PROCESS_INFO;
+            }
+
+            if (process_writable(caller, a, b * sizeof(process_info_t)))
+            {
+                return kernel_process_info_impl((process_info_t *)a, b);
+            }
+        }
+
+        break;
+    case KERNEL_SYSCALL_MALLOC:
+        return (uintptr_t)kernel_malloc_impl(a);
+    case KERNEL_SYSCALL_FREE:
+        kernel_free_impl((void *)a);
+        break;
+    case KERNEL_SYSCALL_HEAP_INFO:
+        if (a && process_writable(caller, a, sizeof(struct heap_info)))
+        {
+            kernel_heap_info_impl((struct heap_info *)a);
+        }
+
+        break;
+    case KERNEL_SYSCALL_CPU_INFO:
+        if (a && process_writable(caller, a, sizeof(struct cpu_info)))
+        {
+            kernel_cpu_info_impl((struct cpu_info *)a);
+        }
+
+        break;
+    case KERNEL_SYSCALL_MESSAGE_TEXT:
+        if (a && c && process_string(caller, (const char *)a, KERNEL_MESSAGE_CATEGORY_SIZE, false) &&
+            process_string(caller, (const char *)c, KERNEL_MESSAGE_TEXT_SIZE, false))
+        {
+            kernel_message_text_impl((const char *)a, (enum severity)b, (const char *)c);
+        }
+
+        break;
+    case KERNEL_SYSCALL_MESSAGE_READ:
+        if (a && b && process_writable(caller, a, sizeof(uint64_t)) &&
+            process_writable(caller, b, sizeof(struct message_info)))
+        {
+            return kernel_message_read_impl((uint64_t *)a, (struct message_info *)b);
+        }
+
+        break;
+    case KERNEL_SYSCALL_TICKS:
+        return ticks;
+    case KERNEL_SYSCALL_IDLE_TICKS:
+        return a < KERNEL_CORES ? idle_ticks[a] : 0;
+    case KERNEL_SYSCALL_LOAD_INFO:
+        if (a && process_writable(caller, a, sizeof(struct kernel_load)))
+        {
+            kernel_load_info_impl((struct kernel_load *)a);
+        }
+
+        break;
+    case KERNEL_SYSCALL_STARTED:
+        return started;
+    case KERNEL_SYSCALL_SHARED_MEMORY:
+        if (a && !process_writable(caller, a, sizeof(size_t)))
+        {
+            break;
+        }
+
+        if (a)
+        {
+            *(size_t *)a = sizeof shared_memory - KERNEL_SHARED_RESERVED_SIZE;
+        }
+
+        return (uintptr_t)(shared_memory + KERNEL_SHARED_RESERVED_SIZE);
+    case KERNEL_SYSCALL_SHARED_REGISTER:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false))
+        {
+            return shared_register_impl((const char *)a, (enum shared_type)b, c);
+        }
+
+        return SHARED_INVALID;
+    case KERNEL_SYSCALL_SHARED_PUBLISH:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false) &&
+            (!c || (b && c <= SHARED_VALUE_MAX_SIZE && process_readable(caller, b, c))))
+        {
+            return shared_publish_impl((const char *)a, (const void *)b, c);
+        }
+
+        return c > SHARED_VALUE_MAX_SIZE ? SHARED_TOO_LARGE : SHARED_INVALID;
+    case KERNEL_SYSCALL_SHARED_READ:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false) &&
+            b && c >= SHARED_VALUE_HEADER_SIZE &&
+            process_writable(caller, b, c > SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE ? SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE : c))
+        {
+            return shared_read_impl((const char *)a, (struct shared_memory_value *)b, c);
+        }
+
+        return b && c < SHARED_VALUE_HEADER_SIZE ? SHARED_TOO_SMALL : SHARED_INVALID;
+    case KERNEL_SYSCALL_SHARED_SNAPSHOT:
+        if (b && c >= SHARED_VALUE_HEADER_SIZE &&
+            process_writable(caller, b, c > SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE ? SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE : c))
+        {
+            return shared_snapshot_impl((uint32_t)a, (struct shared_memory_value *)b, c);
+        }
+
+        return b && c < SHARED_VALUE_HEADER_SIZE ? SHARED_TOO_SMALL : SHARED_INVALID;
+    case KERNEL_SYSCALL_SHARED_COUNT:
+        return shared_count();
+    case KERNEL_SYSCALL_SHARED_INFO:
+        if (a && process_writable(caller, a, sizeof(struct shared_pool_info)))
+        {
+            return shared_info_impl((struct shared_pool_info *)a);
+        }
+
+        return SHARED_INVALID;
+    case KERNEL_SYSCALL_STORAGE_GET:
+        return (uintptr_t)(caller ? caller->storage : NULL);
+    case KERNEL_SYSCALL_STORAGE_SET:
+        if (caller && (!a || process_writable(caller, a, 1)))
+        {
+            caller->storage = (void *)a;
+        }
+
+        break;
+    case KERNEL_SYSCALL_CONSOLE_WRITE:
+        if (a && b && b <= 512 && process_string(caller, (const char *)a, b, false))
+        {
+            return console_queue((const char *)a, b);
+        }
+
+        kernel_message_text_impl("console", SEVERITY_ERROR, "invalid process output buffer");
+        if (caller && !caller->privileged)
+        {
+            kernel_process_fault();
+        }
+
+        return CONSOLE_INVALID;
+    case KERNEL_SYSCALL_USBBOOT:
+        arch_usbboot();
+        break;
+    default:
+        kernel_message_text_impl("syscall", SEVERITY_WARNING, "unknown syscall");
+        break;
+    }
+
+    return 0;
+}
+
+void kernel_svcall(uintptr_t *frame)
+{
+    frame[0] = kernel_syscall(frame[0], frame[1], frame[2], frame[3]);
 }

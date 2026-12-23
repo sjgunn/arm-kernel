@@ -3,35 +3,42 @@
 #include <stdio.h>
 #include <string.h>
 
+#define main bench_main
 #include "../src/apps/bench.c"
+#undef main
 
 static uint32_t now;
-static bool cancelled, parent_alive = true, logged;
+static unsigned tick_calls;
+static bool cancelled, logged;
 static uint32_t quit_after;
 static char output[4096], messages[4096];
 static size_t output_size, messages_size;
 
-uint32_t kernel_ticks(void) { now += 10; return now; }
-uint32_t thread_current_id(void) { return 1; }
-bool thread_exists(uint32_t id) { return id == 1 && parent_alive; }
-bool app_cancelled(struct app_context *context) { (void)context; return cancelled; }
-int app_getchar(struct app_context *context)
+uint32_t kernel_ticks(void)
 {
-    (void)context;
+    tick_calls++;
+    now += 10;
+    return now;
+}
+
+bool process_cancelled(void)
+{
+    return cancelled;
+}
+
+int process_getchar(void)
+{
     if (quit_after && now >= quit_after)
     {
         quit_after = 0;
         return 'q';
     }
+
     return -1;
 }
 
-void kernel_mutex_lock(struct kernel_mutex *mutex) { assert(!mutex->owner); mutex->owner = (struct thread *)1; }
-void kernel_mutex_unlock(struct kernel_mutex *mutex) { assert(mutex->owner); mutex->owner = NULL; }
-
-void app_printf(struct app_context *context, const char *format, ...)
+void process_printf(const char *format, ...)
 {
-    (void)context;
     va_list args;
     va_start(args, format);
     int n = vsnprintf(output + output_size, sizeof output - output_size, format, args);
@@ -40,9 +47,13 @@ void app_printf(struct app_context *context, const char *format, ...)
     output_size += (size_t)n;
 }
 
-void app_message(struct app_context *context, enum severity severity, const char *format, ...)
+void process_print(const char *text)
 {
-    (void)context;
+    process_printf("%s", text);
+}
+
+void process_message(enum severity severity, const char *format, ...)
+{
     assert(severity == SEVERITY_NORMAL);
     va_list args;
     va_start(args, format);
@@ -56,11 +67,10 @@ void app_message(struct app_context *context, enum severity severity, const char
 static void reset(void)
 {
     now = 0;
+    tick_calls = 0;
     cancelled = false;
-    parent_alive = true;
     logged = false;
     quit_after = 0;
-    bench_owner = 0;
     output[0] = '\0';
     messages[0] = '\0';
     output_size = messages_size = 0;
@@ -70,6 +80,7 @@ int main(void)
 {
     assert(BENCH_PHASES == 3 && bench_durations[BENCH_INTEGER] == 3000 &&
            bench_durations[BENCH_FLOAT] == 3000 && bench_durations[BENCH_PRIMES] == 5000);
+    assert(app_bench.stack_size == 1024);
     assert(bench_integer_batch() == BENCH_BATCH && bench_float_batch() == (float)BENCH_BATCH);
     assert(!bench_prime(0) && !bench_prime(1) && bench_prime(2) && bench_prime(3));
     assert(!bench_prime(4) && bench_prime(5) && !bench_prime(9) && bench_prime(97));
@@ -79,63 +90,63 @@ int main(void)
     assert(bench_rate(&(struct bench_result){.operations = 3000, .elapsed_ms = 0}) == 0);
 
     char *all[] = {"bench"};
-    struct app_context context = {.argc = 1, .argv = all};
+    struct process_context context = {.argc = 1, .argv = all};
     reset();
-    app_bench.entry(&context);
-    assert(strstr(output, "bench: integer 3.0") && strstr(output, "bench: float 3.0") &&
-           strstr(output, "bench: primes 5.0"));
+    app_bench.entry(context.argc, context.argv);
+    assert(strstr(output, "bench: integer 3 s, float 3 s, primes 5 s"));
+    assert(strstr(output, "integer 3.010 s") && strstr(output, "float 3.010 s") &&
+           strstr(output, "primes 5.010 s"));
     assert(strstr(output, "ops/s") && strstr(output, "primes,") && strstr(output, "last prime"));
     assert(strstr(messages, "integer") && strstr(messages, "float") && strstr(messages, "primes") && logged);
-    assert(!bench_owner);
 
     char *integer[] = {"bench", "integer"};
-    context = (struct app_context){.argc = 2, .argv = integer};
+    context = (struct process_context){.argc = 2, .argv = integer};
     reset();
-    app_bench.entry(&context);
-    assert(strstr(output, "bench: integer 3.0") && !strstr(output, "bench: float"));
-    assert(bench_integer_sink == BENCH_BATCH && !bench_owner);
+    app_bench.entry(context.argc, context.argv);
+    assert(strstr(output, "bench: integer 3 s") && !strstr(output, "bench: float"));
 
     char *floating[] = {"bench", "float"};
-    context = (struct app_context){.argc = 2, .argv = floating};
+    context = (struct process_context){.argc = 2, .argv = floating};
     reset();
-    app_bench.entry(&context);
-    assert(strstr(output, "bench: float 3.0") && !strstr(output, "bench: integer"));
-    assert(bench_float_sink == (float)BENCH_BATCH);
+    app_bench.entry(context.argc, context.argv);
+    assert(strstr(output, "bench: float 3 s") && !strstr(output, "bench: integer"));
 
     char *primes[] = {"bench", "primes"};
-    context = (struct app_context){.argc = 2, .argv = primes};
+    context = (struct process_context){.argc = 2, .argv = primes};
     reset();
-    struct bench_result prime = bench_primes(&context);
+    struct bench_result prime = bench_primes();
     assert(prime.last >= 3 && prime.last_prime >= 3 && prime.operations > 2 && !prime.stopped);
+    assert(tick_calls < prime.last / 2);
     uint64_t count = 0;
     for (uint32_t n = 2; n <= prime.last; n++)
-        if (bench_prime(n)) count++;
+    {
+        if (bench_prime(n))
+        {
+            count++;
+        }
+    }
+
     assert(count == prime.operations && bench_prime(prime.last_prime));
     reset();
-    app_bench.entry(&context);
-    assert(strstr(output, "bench: primes 5.0") && !strstr(output, "bench: float"));
+    app_bench.entry(context.argc, context.argv);
+    assert(strstr(output, "bench: primes 5 s") && !strstr(output, "bench: float"));
 
     char *invalid[] = {"bench", "nope"};
-    context = (struct app_context){.argc = 2, .argv = invalid};
+    context = (struct process_context){.argc = 2, .argv = invalid};
     reset();
-    app_bench.entry(&context);
+    app_bench.entry(context.argc, context.argv);
     assert(strstr(output, "usage: bench") && !logged);
 
-    context = (struct app_context){.argc = 1, .argv = all};
-    reset();
-    bench_owner = 1;
-    app_bench.entry(&context);
-    assert(strstr(output, "already running") && !logged);
-
+    context = (struct process_context){.argc = 1, .argv = all};
     reset();
     quit_after = 1500;
-    app_bench.entry(&context);
-    assert(strstr(output, "bench: stopped") && !strstr(output, "bench: float") && !logged && !bench_owner);
+    app_bench.entry(context.argc, context.argv);
+    assert(strstr(output, "bench: stopped") && !strstr(output, "bench: float") && !logged);
 
     reset();
     cancelled = true;
-    app_bench.entry(&context);
-    assert(strstr(output, "bench: stopped") && !logged && !bench_owner);
+    app_bench.entry(context.argc, context.argv);
+    assert(strstr(output, "bench: stopped") && !logged);
 
     puts("bench tests passed");
     return 0;

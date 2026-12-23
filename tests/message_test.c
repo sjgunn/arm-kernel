@@ -7,20 +7,125 @@
 #include "../src/kernel.c"
 
 // The message buffer needs nothing from the CPU but the kernel lock
-void *arch_init_stack(void *top, void (*entry)(void *), void *arg) { (void)entry; (void)arg; return top; }
-bool arch_sp_is_below(const void *sp, const void *limit) { return sp < limit; }
-void arch_pend_switch(void) {}
-void arch_start(void) { abort(); }
-unsigned arch_core(void) { return 0; }
-uint32_t arch_heap_size(void) { return 0; }
-void arch_cpu_info(struct cpu_info *info) { (void)info; }
-uint32_t arch_micros(void) { return 0; }
-void arch_idle(void) {}
-void arch_wake_cores(void) {}
+void *arch_init_stack(void *top, void (*entry)(void *), void *arg)
+{
+    (void)entry;
+    (void)arg;
+    return top;
+}
+
+bool arch_sp_is_below(const void *sp, const void *limit)
+{
+    return sp < limit;
+}
+
+void arch_pend_switch(void)
+{
+}
+
+void arch_start(void)
+{
+    abort();
+}
+
+unsigned arch_core(void)
+{
+    return 0;
+}
+
+uint32_t arch_heap_size(void)
+{
+    return 0;
+}
+
+void arch_kernel_stack_info(unsigned core, uint32_t *size, uint32_t *used)
+{
+    *size = 2048;
+    *used = core == arch_core() ? 128 : 0;
+}
+
+void arch_cpu_info(struct cpu_info *info)
+{
+    (void)info;
+}
+
+uint32_t arch_micros(void)
+{
+    return 0;
+}
+
+void arch_idle(void)
+{
+}
+
+void arch_wake_cores(void)
+{
+}
+
+bool arch_privileged(void)
+{
+    return true;
+}
+
+void arch_set_privilege(bool privileged)
+{
+    (void)privileged;
+}
+
+void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap, size_t heap_size)
+{
+    (void)stack;
+    (void)stack_size;
+    (void)heap;
+    (void)heap_size;
+}
+
+bool arch_flash_contains(uintptr_t address, size_t size)
+{
+    (void)address;
+    (void)size;
+    return true;
+}
+
+void arch_usbboot(void)
+{
+    abort();
+}
+
+uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
+{
+    (void)n;
+    (void)a;
+    (void)b;
+    (void)c;
+    abort();
+}
 
 static bool locked;
-uint32_t arch_lock(void) { assert(!locked); locked = true; return 0; }
-void arch_unlock(uint32_t previous) { (void)previous; assert(locked); locked = false; }
+
+uint32_t arch_lock(void)
+{
+    assert(!locked);
+    locked = true;
+    return 0;
+}
+
+void arch_unlock(uint32_t previous)
+{
+    (void)previous;
+    assert(locked);
+    locked = false;
+}
+
+uint32_t arch_heap_lock(void)
+{
+    return 0;
+}
+
+void arch_heap_unlock(uint32_t previous)
+{
+    (void)previous;
+}
 
 // Message number n, with text of a length that varies, so that messages do
 // not all end up at the same places in the ring.
@@ -119,6 +224,7 @@ int main(void)
             slow_next = info.tick + 1;
         }
     }
+
     assert(dmesg_start > DMESG_RING_BUFFER_SIZE); // the start has moved up, right round the ring
 
     position = 0;
@@ -132,6 +238,7 @@ int main(void)
         check_numbered(&info, oldest + count);
         count++;
     }
+
     assert(oldest + count == 20000);
     // The buffer is as full as whole messages allow: there was no room to keep one more
     assert(dmesg_end - dmesg_start > DMESG_RING_BUFFER_SIZE - (sizeof(struct message_header) + KERNEL_MESSAGE_CATEGORY_SIZE + KERNEL_MESSAGE_TEXT_SIZE));

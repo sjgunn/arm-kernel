@@ -3,7 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#define main thread_main
 #include "../src/apps/thread.c"
+#undef main
 
 static uint32_t now;
 static bool auto_tick;
@@ -15,18 +17,49 @@ static bool worker_cancelled;
 static char output[512];
 static size_t output_size;
 
-void kernel_mutex_lock(struct kernel_mutex *mutex) { assert(!mutex->owner); mutex->owner = (struct thread *)1; }
-void kernel_mutex_unlock(struct kernel_mutex *mutex) { assert(mutex->owner); mutex->owner = NULL; }
-uint32_t kernel_ticks(void) { if (auto_tick) now++; return now; }
-uint32_t thread_current_id(void) { return 1; }
-bool thread_exists(uint32_t id) { return id < 100 && alive[id]; }
+void kernel_mutex_lock(struct kernel_mutex *mutex)
+{
+    assert(!mutex->owner);
+    mutex->owner = (struct thread *)1;
+}
+
+void kernel_mutex_unlock(struct kernel_mutex *mutex)
+{
+    assert(mutex->owner);
+    mutex->owner = NULL;
+}
+
+uint32_t kernel_ticks(void)
+{
+    if (auto_tick)
+    {
+        now++;
+    }
+
+    return now;
+}
+
+uint32_t thread_current_id(void)
+{
+    return 1;
+}
+
+bool thread_exists(uint32_t id)
+{
+    return id < 100 && alive[id];
+}
+
 bool thread_create_sized_id_reserve(const char *name, thread_entry_t entry, void *arg, size_t size, uint32_t *id, unsigned reserve)
 {
     assert(strcmp(name, "load00") == 0 || strncmp(name, "load", 4) == 0);
     assert(entry && arg && size == WORKER_STACK);
     assert(!run.ready);
     assert(reserve == 1);
-    if (created + reserve >= max_workers) return false;
+    if (created + reserve >= max_workers)
+    {
+        return false;
+    }
+
     *id = 10 + created++;
     alive[*id] = true;
     return true;
@@ -37,18 +70,35 @@ void thread_sleep(uint32_t ms)
     now += ms / KERNEL_TICK_MS;
     if (run.stop)
     {
-        for (unsigned i = 0; i < run.count; i++) alive[run.workers[i].id] = false;
+        for (unsigned i = 0; i < run.count; i++)
+        {
+            alive[run.workers[i].id] = false;
+        }
     }
 }
 
-void thread_yield(void) { thread_sleep(KERNEL_TICK_MS); }
-
-bool app_cancelled(struct app_context *context) { (void)context; return cancelled; }
-bool thread_cancelled(void) { return cancelled || worker_cancelled; }
-void app_sleep(struct app_context *context, uint32_t ms) { (void)context; thread_sleep(ms); }
-void app_printf(struct app_context *context, const char *format, ...)
+void thread_yield(void)
 {
-    (void)context;
+    thread_sleep(KERNEL_TICK_MS);
+}
+
+bool process_cancelled(void)
+{
+    return cancelled;
+}
+
+bool thread_cancelled(void)
+{
+    return cancelled || worker_cancelled;
+}
+
+void process_sleep(uint32_t ms)
+{
+    thread_sleep(ms);
+}
+
+void process_printf(const char *format, ...)
+{
     va_list args;
     va_start(args, format);
     int n = vsnprintf(output + output_size, sizeof output - output_size, format, args);
@@ -102,9 +152,9 @@ int main(void)
     // The app retries until creation fails, keeps the console and itself out
     // of the worker count, and stops the workers on graceful cancellation.
     char *args[] = {"thread", "test"};
-    struct app_context context = {.argc = 2, .argv = args};
+    struct process_context context = {.argc = 2, .argv = args};
     max_workers = 5;
-    app_thread.entry(&context);
+    process_thread.entry(context.argc, context.argv);
     assert(created == 4 && strstr(output, "4 workers"));
     assert(strstr(output, "done") && !run.active && run.count == 4);
     assert(run.ready);
@@ -114,24 +164,28 @@ int main(void)
         static const unsigned offsets[] = {0, 1300, 2500, 3800};
         assert(thread_test_offset(i, run.count) == offsets[i]);
     }
+
     assert(now >= THREAD_TEST_DURATION_MS);
-    for (unsigned i = 0; i < run.count; i++) assert(!alive[run.workers[i].id]);
+    for (unsigned i = 0; i < run.count; i++)
+    {
+        assert(!alive[run.workers[i].id]);
+    }
 
     reset();
     max_workers = 0;
-    app_thread.entry(&context);
+    process_thread.entry(context.argc, context.argv);
     assert(created == 0 && strstr(output, "0 workers") && !run.active);
 
     reset();
     max_workers = 3;
     cancelled = true;
-    app_thread.entry(&context);
+    process_thread.entry(context.argc, context.argv);
     assert(created == 2 && strstr(output, "stopped") && !run.active);
     assert(!alive[10] && !alive[11]);
 
     reset();
     max_workers = KERNEL_MAX_THREADS;
-    app_thread.entry(&context);
+    process_thread.entry(context.argc, context.argv);
     assert(created == KERNEL_MAX_THREADS - 1);
     assert(run.count == KERNEL_MAX_THREADS - 1);
 

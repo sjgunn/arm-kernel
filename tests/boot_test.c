@@ -18,9 +18,9 @@
 static unsigned count;
 static struct message_info messages[20];
 static jmp_buf boot;
+static bool stdio_started;
+static bool heap_checked;
 static bool console_created;
-static bool blink_started;
-static struct thread console_thread_stub;
 
 void kernel_message(const char *category, enum severity severity, const char *format, ...)
 {
@@ -36,36 +36,50 @@ void kernel_message(const char *category, enum severity severity, const char *fo
     count++;
 }
 
-void stdio_init_all(void) {}
-void console_thread(void *arg) { (void)arg; }
+void stdio_init_all(void)
+{
+    assert(!stdio_started);
+    stdio_started = true;
+}
+
+void sleep_ms(uint32_t ms)
+{
+    (void)ms;
+}
+
+void stdio_flush(void)
+{
+    assert(stdio_started);
+}
+
+void console_thread(void *arg)
+{
+    (void)arg;
+}
 
 void kernel_cpu_info(struct cpu_info *info)
 {
-    *info = (struct cpu_info){.chip = "RP2040", .core = "Cortex-M0+", .board = "pico",
-                              .serial = "E660123456789ABC", .architecture = "ARMv6-M",
-                              .clock_hz = 400000000, .cores = 2};
+    assert(!stdio_started);
+    *info = (struct cpu_info){.chip = "RP2350", .core = "Cortex-M33", .board = "pico2", .serial = "E660123456789ABC", .architecture = "ARMv8-M Mainline", .clock_hz = 350000000, .cores = 2, .fpu = true, .mpu_regions = 8};
 }
 
-void kernel_heap_info(struct heap_info *info) { *info = (struct heap_info){0}; }
-
-struct thread *thread_create_sized(const char *name, thread_entry_t entry, void *arg, size_t size)
+void kernel_heap_info(struct heap_info *info)
 {
-    assert(strcmp(name, "console") == 0 && entry == console_thread && !arg && size == 5120);
+    assert(stdio_started);
+    heap_checked = true;
+    *info = (struct heap_info){0};
+}
+
+uint32_t kernel_service_create(const char *name, process_entry_t entry, void *arg, size_t size)
+{
+    assert(strcmp(name, "console") == 0 && entry == console_thread && !arg && size == 2048);
     console_created = true;
-    return &console_thread_stub;
-}
-
-uint32_t apps_launch(const char *name, int argc, char **argv, bool foreground, bool from_console)
-{
-    assert(console_created && strcmp(name, "blink") == 0 && argc == 1);
-    assert(argv && strcmp(argv[0], "blink") == 0 && !foreground && !from_console);
-    blink_started = true;
     return 1;
 }
 
 void kernel_start(void)
 {
-    assert(console_created && blink_started);
+    assert(stdio_started && heap_checked && console_created && count == 16);
     longjmp(boot, 1);
 }
 
@@ -74,8 +88,11 @@ static const char *text(const char *category, unsigned n)
     for (unsigned i = 0; i < count; i++)
     {
         if (strcmp(messages[i].category, category) == 0 && n-- == 0)
+        {
             return messages[i].text;
+        }
     }
+
     assert(0 && "missing message");
     return NULL;
 }
@@ -83,28 +100,45 @@ static const char *text(const char *category, unsigned n)
 int main(void)
 {
     struct cpu_info cpu = {
-        .chip = "RP2040", .core = "Cortex-M0+", .board = "pico", .serial = "E660123456789ABC",
-        .architecture = "ARMv6-M", .clock_hz = 400000000, .cores = 2,
-        .ram_bytes = 264 * 1024, .flash_bytes = 2 * 1024 * 1024, .firmware_bytes = 58000,
-        .reset_reason = 0, .watchdog_scratch = {0x01234567, 0x89abcdef, 0xffffffff, 0, 1, 2, 3, 4},
+        .chip = "RP2350",
+        .core = "Cortex-M33",
+        .board = "pico2",
+        .serial = "E660123456789ABC",
+        .architecture = "ARMv8-M Mainline",
+        .clock_hz = 350000000,
+        .cores = 2,
+        .fpu = true,
+        .mpu_regions = 8,
+        .ram_bytes = 520 * 1024,
+        .static_ram_bytes = 320000,
+        .scratch_ram_bytes = 8192,
+        .flash_bytes = 4 * 1024 * 1024,
+        .firmware_bytes = 58000,
+        .reset_reason = 0,
+        .watchdog_scratch = {0x01234567, 0x89abcdef, 0xffffffff, 0, 1, 2, 3, 4},
     };
-    struct heap_info heap = {.size = 210000, .stacks = 2048};
+
+    struct heap_info heap = {.size = 262144, .stacks = 2048, .arena_size = 8192, .arena_bytes = 8192, .shared_size = 4096};
     boot_messages(&cpu, &heap);
-    assert(count == 12);
-    assert(strcmp(text("kernel", 0), "MTech MCU Kernel Version 1.00") == 0);
-    assert(strcmp(text("kernel", 1), "RP2040 2x Cortex-M0+ @ 400 MHz") == 0);
-    assert(strcmp(text("kernel", 2), "Serial E660123456789ABC") == 0);
-    assert(strcmp(text("cpu", 0), "board pico; ARMv6-M; hardware FPU absent") == 0);
-    assert(strcmp(text("memory", 0), "SRAM: 264 KiB total (including 8 KiB scratch RAM)") == 0);
-    assert(strcmp(text("memory", 1), "flash: 2048 KiB capacity; firmware 58000 bytes") == 0);
-    assert(strcmp(text("memory", 2), "heap: 210000 bytes total; 2048 bytes reserved for thread stacks") == 0);
-    assert(strcmp(text("scheduler", 0), "32 thread slots; 2048 bytes default stack; 1 ms tick") == 0);
+    assert(count == 16);
+    assert(strcmp(text("kernel", 0), "MTech MCU Kernel Version 1.01") == 0);
+    assert(strcmp(text("cpu", 0), "RP2350 2x Cortex-M33 @ 350 MHz") == 0);
+    assert(strcmp(text("cpu", 1), "Serial E660123456789ABC") == 0);
+    assert(strcmp(text("cpu", 2), "Board pico2; ARMv8-M Mainline; hardware FPU present") == 0);
+    assert(strcmp(text("memory", 0), "SRAM: 520 KiB total (including 8 KiB scratch RAM)") == 0);
+    assert(strcmp(text("memory", 1), "Fixed RAM: 320000 bytes; scratch: 8192 bytes") == 0);
+    assert(strcmp(text("memory", 2), "Flash: 4096 KiB capacity; firmware 58000 bytes") == 0);
+    assert(strcmp(text("memory", 3), "Arena pool: 8192/262144 bytes allocated; 2048 bytes in thread stacks") == 0);
+    assert(strcmp(text("memory", 4), "Arena: 8192 bytes/process; shared: 4096 bytes; 256 heap blocks") == 0);
+    assert(strcmp(text("scheduler", 0), "32 process slots; 2048 bytes default stack; 1 ms tick") == 0);
+    assert(strcmp(text("protection", 0), "MPU: 8 regions/core; flash + private stack/heap + fixed shared") == 0);
 #if PICO_DEFAULT_UART_BAUD_RATE == 1000000
 #if defined(LIB_PICO_STDIO_USB) && LIB_PICO_STDIO_USB
     assert(strcmp(text("console", 0), "UART0: GP0 TX, GP1 RX, 1000000 8N1; USB stdio enabled") == 0);
 #else
     assert(strcmp(text("console", 0), "UART0: GP0 TX, GP1 RX, 1000000 8N1; USB stdio disabled") == 0);
 #endif
+    assert(strcmp(text("console", 1), "Console service; help, top, usbboot, reboot, dmesg, kill, bench, run, attach, shared, watch") == 0);
 #else
 #if defined(LIB_PICO_STDIO_USB) && LIB_PICO_STDIO_USB
     assert(strcmp(text("console", 0), "UART0: GP0 TX, GP1 RX, 115200 8N1; USB stdio enabled") == 0);
@@ -112,33 +146,45 @@ int main(void)
     assert(strcmp(text("console", 0), "UART0: GP0 TX, GP1 RX, 115200 8N1; USB stdio disabled") == 0);
 #endif
 #endif
-    assert(strcmp(text("reset", 0), "watchdog reason: 0x00 (none)") == 0);
-    assert(strcmp(text("reset", 1), "scratch[0-3]: 01234567 89abcdef ffffffff 00000000") == 0);
-    assert(strcmp(text("reset", 2), "scratch[4-7]: 00000001 00000002 00000003 00000004 (SDK reserved)") == 0);
+    assert(strcmp(text("reset", 0), "Watchdog reason: 0x00 (none)") == 0);
+    assert(strcmp(text("reset", 1), "Scratch[0-3]: 01234567 89abcdef ffffffff 00000000") == 0);
+    assert(strcmp(text("reset", 2), "Scratch[4-7]: 00000001 00000002 00000003 00000004 (SDK reserved)") == 0);
 
-    cpu.chip = "RP2350"; cpu.core = "Cortex-M33"; cpu.board = "pico2";
-    cpu.architecture = "ARMv8-M Mainline"; cpu.fpu = true; cpu.clock_hz = 150000000;
-    cpu.ram_bytes = 520 * 1024; cpu.flash_bytes = 4 * 1024 * 1024; cpu.firmware_bytes = 39000;
+    cpu.chip = "RP2350";
+    cpu.core = "Cortex-M33";
+    cpu.board = "pico2";
+    cpu.architecture = "ARMv8-M Mainline";
+    cpu.fpu = true;
+    cpu.clock_hz = 150000000;
+    cpu.ram_bytes = 520 * 1024;
+    cpu.flash_bytes = 4 * 1024 * 1024;
+    cpu.firmware_bytes = 39000;
     count = 0;
     cpu.reset_reason = 1;
     boot_messages(&cpu, &heap);
-    assert(strcmp(text("cpu", 0), "board pico2; ARMv8-M Mainline; hardware FPU present") == 0);
+    assert(strcmp(text("cpu", 2), "Board pico2; ARMv8-M Mainline; hardware FPU present") == 0);
     assert(strcmp(text("memory", 0), "SRAM: 520 KiB total (including 8 KiB scratch RAM)") == 0);
-    assert(strcmp(text("memory", 1), "flash: 4096 KiB capacity; firmware 39000 bytes") == 0);
-    assert(strcmp(text("reset", 0), "watchdog reason: 0x01 (timer)") == 0);
+    assert(strcmp(text("memory", 2), "Flash: 4096 KiB capacity; firmware 39000 bytes") == 0);
+    assert(strcmp(text("reset", 0), "Watchdog reason: 0x01 (timer)") == 0);
     count = 0;
     cpu.reset_reason = 2;
     boot_messages(&cpu, &heap);
-    assert(strcmp(text("reset", 0), "watchdog reason: 0x02 (force)") == 0);
+    assert(strcmp(text("reset", 0), "Watchdog reason: 0x02 (force)") == 0);
     count = 0;
     cpu.reset_reason = 3;
     boot_messages(&cpu, &heap);
-    assert(strcmp(text("reset", 0), "watchdog reason: 0x03 (timer+force)") == 0);
+    assert(strcmp(text("reset", 0), "Watchdog reason: 0x03 (timer+force)") == 0);
 
     count = 0;
+    stdio_started = false;
+    heap_checked = false;
+    console_created = false;
     if (setjmp(boot) == 0)
+    {
         firmware_main();
-    assert(console_created && blink_started);
+    }
+
+    assert(stdio_started && heap_checked && console_created && count == 16);
 
     puts("boot tests passed");
     return 0;

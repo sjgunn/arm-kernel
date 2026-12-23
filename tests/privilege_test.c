@@ -1,0 +1,267 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../src/kernel.c"
+
+static bool privileged = true;
+static unsigned calls, switches;
+static bool selected_privilege;
+
+void *arch_init_stack(void *top, void (*entry)(void *), void *arg)
+{
+    (void)entry;
+    (void)arg;
+    return (uint8_t *)top - 84;
+}
+
+bool arch_sp_is_below(const void *sp, const void *limit)
+{
+    return sp < limit;
+}
+
+void arch_pend_switch(void)
+{
+    switches++;
+}
+
+void arch_start(void)
+{
+    abort();
+}
+
+unsigned arch_core(void)
+{
+    return 0;
+}
+
+uint32_t arch_heap_size(void)
+{
+    return 200000;
+}
+
+void arch_kernel_stack_info(unsigned core, uint32_t *size, uint32_t *used)
+{
+    *size = 2048;
+    *used = core == arch_core() ? 128 : 0;
+}
+
+void arch_cpu_info(struct cpu_info *info)
+{
+    *info = (struct cpu_info){.chip = "RP2350"};
+}
+
+uint32_t arch_micros(void)
+{
+    return 10;
+}
+
+void arch_idle(void)
+{
+}
+
+void arch_wake_cores(void)
+{
+}
+
+bool arch_privileged(void)
+{
+    return privileged;
+}
+
+void arch_set_privilege(bool value)
+{
+    selected_privilege = value;
+}
+
+void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap, size_t heap_size)
+{
+    (void)stack;
+    (void)stack_size;
+    (void)heap;
+    (void)heap_size;
+}
+
+bool arch_flash_contains(uintptr_t address, size_t size)
+{
+    (void)address;
+    (void)size;
+    return true;
+}
+
+void arch_usbboot(void)
+{
+    abort();
+}
+
+uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
+{
+    assert(!privileged);
+    uintptr_t frame[4] = {n, a, b, c};
+    calls++;
+    privileged = true;
+    kernel_svcall(frame);
+    privileged = false;
+    return frame[0];
+}
+
+uint32_t arch_lock(void)
+{
+    return 0;
+}
+
+void arch_unlock(uint32_t previous)
+{
+    (void)previous;
+}
+
+uint32_t arch_heap_lock(void)
+{
+    return 0;
+}
+
+void arch_heap_unlock(uint32_t previous)
+{
+    (void)previous;
+}
+
+static void entry(void *arg)
+{
+    (void)arg;
+}
+
+int main(void)
+{
+    assert(!process_create("invalid", NULL, NULL));
+    uint32_t parent = process_create_sized("parent", entry, NULL, 256);
+    assert(parent && !threads[0].privileged);
+    kernel_current[0] = &threads[0];
+    threads[0].on_core = true;
+    int host_stack;
+    void *real_stack = threads[0].stack_limit;
+    size_t real_stack_size = threads[0].stack_size;
+    threads[0].stack_limit = (void *)(((uintptr_t)&host_stack - 32768) & ~(uintptr_t)31);
+    threads[0].stack_size = 65536;
+
+    privileged = false;
+    assert(process_current_id() == parent);
+    assert(process_exists(parent) && !kernel_is_idle(parent));
+    assert(!process_cancelled());
+    assert(process_cancel(parent) && process_cancelled());
+    assert(process_cancel_requested(parent));
+    threads[0].cancel_requested = false;
+
+    uint32_t child = process_create_sized("child", entry, NULL, 256);
+    assert(child);
+    assert(child != parent);
+    assert(!threads[1].privileged);
+    process_info_t info[KERNEL_MAX_PROCESS_INFO + 1];
+    assert(kernel_process_info(info, KERNEL_MAX_PROCESS_INFO + 1) == 2);
+    assert(info[0].id == parent && info[1].id == child);
+
+    size_t shared_size = 0;
+    unsigned before_shared = calls;
+    assert(kernel_shared_memory(NULL) && calls == before_shared);
+    struct kernel_mutex *mutex = kernel_shared_memory(&shared_size);
+    assert(calls == before_shared + 1);
+    assert(shared_size == KERNEL_SHARED_SIZE - KERNEL_SHARED_RESERVED_SIZE);
+    struct kernel_semaphore *semaphore = (struct kernel_semaphore *)(mutex + 1);
+    kernel_mutex_lock(mutex);
+    assert(mutex->owner == &threads[0]);
+    kernel_mutex_unlock(mutex);
+    assert(mutex->owner == NULL);
+    assert(kernel_mutex_lock_cancelable(mutex));
+    kernel_mutex_unlock(mutex);
+
+    kernel_semaphore_signal(semaphore);
+    assert(kernel_semaphore_try_wait(semaphore));
+    assert(!kernel_semaphore_try_wait(semaphore));
+    kernel_semaphore_signal(semaphore);
+    kernel_semaphore_wait(semaphore);
+    kernel_semaphore_signal(semaphore);
+    assert(kernel_semaphore_wait_cancelable(semaphore));
+
+    unsigned before = switches;
+    mutex->owner = &threads[1];
+    assert(kernel_syscall(KERNEL_SYSCALL_MUTEX_LOCK, (uintptr_t)mutex, 0, 0) == 0);
+    assert(threads[0].state == THREAD_BLOCKED && switches == before + 1);
+    mutex->owner = NULL;
+    assert(kernel_syscall(KERNEL_SYSCALL_MUTEX_LOCK_CANCELABLE, (uintptr_t)mutex, 0, 0) == 1);
+    kernel_mutex_unlock(mutex);
+
+    assert(kernel_syscall(KERNEL_SYSCALL_SEMAPHORE_WAIT, (uintptr_t)semaphore, 0, 0) == 0);
+    assert(threads[0].state == THREAD_BLOCKED && switches == before + 2);
+    kernel_semaphore_signal(semaphore);
+    assert(kernel_syscall(KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE, (uintptr_t)semaphore, 0, 0) == 1);
+
+    void *allocation = kernel_malloc(32);
+    assert(allocation && threads[0].heap_bytes == 32);
+    process_set_storage(allocation);
+    assert(process_storage() == allocation);
+    process_set_storage(NULL);
+    assert(process_storage() == NULL);
+    kernel_free(allocation);
+    assert(threads[0].heap_bytes == 0);
+    assert(!thread_create("legacy", entry, NULL));
+
+    thread_yield();
+    assert(switches == before + 3);
+    thread_sleep(10);
+    assert(threads[0].state == THREAD_SLEEPING && switches == before + 4);
+    assert(kernel_ticks() == 0 && kernel_started() == false);
+    assert(kernel_idle_ticks(0) == 0 && kernel_idle_ticks(KERNEL_CORES) == 0);
+
+    struct kernel_load load;
+    kernel_load_info(&load);
+    assert(load.ticks == 0);
+    struct heap_info heap;
+    kernel_heap_info(&heap);
+    assert(heap.size == KERNEL_MAX_PROCESSES * KERNEL_ARENA_SIZE);
+    struct cpu_info cpu;
+    kernel_cpu_info(&cpu);
+    assert(strcmp(cpu.chip, "RP2350") == 0);
+    kernel_message_text("test", SEVERITY_NORMAL, "from process");
+    uint64_t position = 0;
+    struct message_info message;
+    assert(kernel_message_read(&position, &message) && strcmp(message.text, "from process") == 0);
+
+    char key[] = "svc.key";
+    uint8_t data[] = {0x12, 0x34, 0x56, 0x78};
+    uint8_t buffer[SHARED_VALUE_HEADER_SIZE + sizeof data] __attribute__((aligned(8)));
+    struct shared_memory_value *value = (struct shared_memory_value *)buffer;
+    assert(shared_register_result(key, SHARED_TYPE_BYTES, sizeof data) == SHARED_OK);
+    assert(shared_publish_result(key, data, sizeof data) == SHARED_OK);
+    assert(shared_read_result(key, value, sizeof buffer) == SHARED_OK);
+    assert(value->len == sizeof data && memcmp(value->value, data, sizeof data) == 0);
+    assert(value->index == 0 && value->count == 1);
+    assert(shared_count() == 1);
+    struct shared_pool_info shared;
+    assert(shared_info_result(&shared) == SHARED_OK && shared.count == 1);
+
+    assert(kernel_syscall(999, 0, 0, 0) == 0);
+    assert(kernel_message_read(&position, &message) && strcmp(message.text, "unknown syscall") == 0);
+
+    before = switches;
+    assert(kernel_syscall(KERNEL_SYSCALL_EXIT, 0, 0, 0) == 0);
+    assert(threads[0].state == THREAD_UNUSED && switches == before + 1);
+    threads[0].state = THREAD_READY;
+
+    privileged = true;
+    threads[0].stack_limit = real_stack;
+    threads[0].stack_size = real_stack_size;
+    kernel_current[0] = NULL;
+    threads[0].on_core = false;
+    init_thread(&idle[0], "idle0", idle_stack[0], sizeof idle_stack[0], idle_thread, NULL);
+    idle[0].privileged = true;
+    assert(kernel_pick_next() == &threads[0] || kernel_current[0] == &threads[1]);
+    assert(!selected_privilege);
+    kernel_current[0] = NULL;
+    threads[0].on_core = false;
+    threads[1].on_core = false;
+    assert(process_kill(parent) && process_kill(child));
+    assert(!process_exists(parent) && !process_exists(child));
+    assert(kernel_pick_next() == &idle[0] && selected_privilege);
+    assert(process_current_id() == 0);
+    assert(calls > 20);
+    puts("privilege tests passed");
+}

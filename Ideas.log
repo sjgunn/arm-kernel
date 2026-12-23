@@ -1,12 +1,15 @@
-Privilege kernel execution
-MPU-enforced memory protection
-Private memory regions
-Kernel-managed shared memory
-System calls for controlled data publication
-
-Shared memory dictionary (key,timestamp,value,type,len)
-Synchronisation, sequence counters and atomic publications
-
-Interprocessor communication
-
-Hub75 LED matrix control
+[x] Privilege kernel execution
+[x] MPU-enforced memory protection
+[x] Private memory regions
+[x] Illegal memory access, stack overflow, divide by zero tests
+[x] System calls for controlled data publication
+[x] Kernel-managed shared memory
+[x] Shared memory dictionary (key,timestamp,type,len,value)
+[x] Synchronisation, update counters and atomic publications
+[x] Drop THREAD_OVERFLOWED and THREAD_FAULTED; terminate faulting processes
+[x] Drop PROCESS_MAX_SESSIONS; track all scheduler slots and allocate arenas on demand
+[x] Native process structure
+[x] Move processes.x up a level
+[ ] Interprocessor communication
+[ ] Hub75 LED matrix control
+[ ] Load a process from external storage

@@ -1,34 +1,38 @@
-#include "apps.h"
+#include "../process.h"
+#include <stdlib.h>
 
-static void help(struct app_context *context)
+static int main(int argc, char **argv)
 {
-    if (context->argc > 2)
+    if (argc > 2)
     {
-        app_printf(context, "usage: help [app]\n");
-        return;
+        process_printf("usage: help [process]\n");
+        return EXIT_FAILURE;
     }
 
-    // Started with `run help`, this is a background app, and what those
+    // Started with `run help`, this is a background process, and what those
     // print is not shown
-    if (context->session)
+    if (process_id())
     {
-        return;
+        return EXIT_FAILURE;
     }
 
-    if (context->argc == 1)
+    if (argc == 1)
     {
-        apps_help();
+        process_help();
     }
-    else if (!apps_describe(context->argv[1]))
+
+    else if (!process_describe(argv[1]))
     {
-        console_printf("unknown command or app: %s\n", context->argv[1]);
+        console_printf("unknown command or process: %s\n", argv[1]);
     }
+
+    return EXIT_SUCCESS;
 }
 
-const struct app app_help = {
+const struct process app_help = {
     .name = "help",
-    .help = "[app]: list the apps, or describe one",
-    .usage = "usage: help [app]\n",
+    .help = "[process]: list the processes, or describe one",
+    .usage = "usage: help [process]\n",
     .shell = true,
-    .entry = help,
+    .entry = main,
 };

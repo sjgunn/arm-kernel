@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "apps.h"
+#include "../process.h"
 #include "../kernel.h"
 
 #define WORKER_STACK 256
@@ -89,6 +89,7 @@ static void stop_workers(void)
         {
             thread_yield();
         }
+
         else
         {
             thread_sleep(10);
@@ -96,20 +97,20 @@ static void stop_workers(void)
     }
 }
 
-static void thread_test(struct app_context *context)
+static int main(int argc, char **argv)
 {
-    if (context->argc != 2 || strcmp(context->argv[1], "test") != 0)
+    if (argc != 2 || strcmp(argv[1], "test") != 0)
     {
-        app_printf(context, "%s", app_thread.usage);
-        return;
+        process_printf("%s", process_thread.usage);
+        return 0;
     }
 
     kernel_mutex_lock(&run.lock);
     if (run.active && (thread_exists(run.parent) || !workers_done_locked()))
     {
         kernel_mutex_unlock(&run.lock);
-        app_printf(context, "thread test already running\n");
-        return;
+        process_printf("thread test already running\n");
+        return 0;
     }
 
     run.start = kernel_ticks();
@@ -138,19 +139,19 @@ static void thread_test(struct app_context *context)
         kernel_mutex_unlock(&run.lock);
     }
 
-    app_printf(context, "thread test: %u workers, 20 s\n", run.count);
+    process_printf("thread test: %u workers, 20 s\n", run.count);
 
     if (!run.count)
     {
         kernel_mutex_lock(&run.lock);
         run.active = false;
         kernel_mutex_unlock(&run.lock);
-        return;
+        return 0;
     }
 
     for (;;)
     {
-        if (app_cancelled(context))
+        if (process_cancelled())
         {
             break;
         }
@@ -169,13 +170,14 @@ static void thread_test(struct app_context *context)
     run.active = false;
     kernel_mutex_unlock(&run.lock);
 
-    app_printf(context, "thread test %s\n", app_cancelled(context) ? "stopped" : "done");
+    process_printf("thread test %s\n", process_cancelled() ? "stopped" : "done");
+    return 0;
 }
 
-const struct app app_thread = {
+const struct process process_thread = {
     .name = "thread",
     .help = "test: run 5 threads to saturate CPU load for 20 seconds",
     .usage = "usage: thread test\n",
     .stack_size = 2048,
-    .entry = thread_test,
+    .entry = main,
 };

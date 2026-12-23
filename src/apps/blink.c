@@ -1,4 +1,4 @@
-#include "apps.h"
+#include "../process.h"
 #include "blink_hw.h"
 
 #include "../kernel.h"
@@ -60,9 +60,9 @@ static void drain_signals(void)
     }
 }
 
-static void cleanup(struct app_context *context)
+static void cleanup(void)
 {
-    (void)context;
+
     uint32_t id = thread_current_id();
     kernel_mutex_lock(&blink.guard);
     if (blink.active && blink.owner == id)
@@ -78,14 +78,14 @@ static void cleanup(struct app_context *context)
     kernel_mutex_unlock(&blink.guard);
 }
 
-static void blink_app(struct app_context *context)
+static int main(int argc, char **argv)
 {
     uint32_t period = 250;
 
-    if (context->argc >= 2 && !app_parse_int(context->argv[1], &period))
+    if (argc >= 2 && !process_parse_int(argv[1], &period))
     {
-        app_printf(context, app_blink.usage);
-        return;
+        process_printf("%s", process_blink.usage);
+        return 0;
     }
 
     kernel_mutex_lock(&blink.guard);
@@ -93,8 +93,8 @@ static void blink_app(struct app_context *context)
     {
         uint32_t owner = blink.owner;
         kernel_mutex_unlock(&blink.guard);
-        app_printf(context, "blink already running (tid %lu)\n", (unsigned long)owner);
-        return;
+        process_printf("blink already running (tid %lu)\n", (unsigned long)owner);
+        return 0;
     }
 
     if (blink.active)
@@ -107,8 +107,8 @@ static void blink_app(struct app_context *context)
     if (!blink_led_init())
     {
         kernel_mutex_unlock(&blink.guard);
-        app_printf(context, "blink: board has no GPIO LED\n");
-        return;
+        process_printf("blink: board has no GPIO LED\n");
+        return 0;
     }
 
     blink_led_set(false);
@@ -121,8 +121,8 @@ static void blink_app(struct app_context *context)
         blink.active = false;
         blink.owner = 0;
         kernel_mutex_unlock(&blink.guard);
-        app_printf(context, "blink: no alarm available\n");
-        return;
+        process_printf("blink: no alarm available\n");
+        return 0;
     }
 
     kernel_mutex_unlock(&blink.guard);
@@ -131,12 +131,12 @@ static void blink_app(struct app_context *context)
     {
         if (!kernel_semaphore_wait_cancelable(&blink.signal))
         {
-            return;
+            return 0;
         }
 
-        if (app_cancelled(context))
+        if (process_cancelled())
         {
-            return;
+            return 0;
         }
 
         kernel_mutex_lock(&blink.guard);
@@ -145,13 +145,13 @@ static void blink_app(struct app_context *context)
             blink.on = !blink.on;
             blink_led_set(blink.on);
 
-            app_printf(context, "blink: LED %s\n", blink.on ? "on" : "off");
+            process_printf("blink: LED %s\n", blink.on ? "on" : "off");
 
             if (!schedule(period))
             {
                 kernel_mutex_unlock(&blink.guard);
-                app_printf(context, "blink: no alarm available\n");
-                return;
+                process_printf("blink: no alarm available\n");
+                return 0;
             }
         }
 
@@ -159,10 +159,10 @@ static void blink_app(struct app_context *context)
     }
 }
 
-const struct app app_blink = {
+const struct process process_blink = {
     .name = "blink",
     .help = "[period_ms]: toggle the on-board LED",
     .usage = "usage: blink [period_ms 1-60000]\n  default: 250 ms; one instance at a time\n",
-    .entry = blink_app,
+    .entry = main,
     .cleanup = cleanup,
 };

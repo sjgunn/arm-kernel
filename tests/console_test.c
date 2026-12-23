@@ -19,7 +19,8 @@ static int collect(const char *format, ...)
     return n;
 }
 
-#include "../src/apps/apps.h"
+#include "../src/process.h"
+static uint8_t shared[KERNEL_SHARED_SIZE] __attribute__((aligned(8)));
 #define printf collect
 #include "../src/console.c"
 #undef printf
@@ -30,46 +31,116 @@ static char first_argument[80];
 static bool foreground;
 static int foreground_keys;
 static int last_foreground_key;
+static const char *pending_output;
+static unsigned lock_failures;
 
-void kernel_mutex_lock(struct kernel_mutex *m) { assert(!m->owner); m->owner = (struct thread *)1; }
-void kernel_mutex_unlock(struct kernel_mutex *m) { assert(m->owner); m->owner = NULL; }
-void thread_sleep(uint32_t ms) { (void)ms; }
-int getchar_timeout_us(uint32_t timeout_us) { (void)timeout_us; return -1; }
+void kernel_mutex_lock(struct kernel_mutex *m)
+{
+    assert(!m->owner);
+    m->owner = (struct thread *)1;
+}
+
+bool kernel_mutex_try_lock(struct kernel_mutex *m)
+{
+    if (lock_failures)
+    {
+        lock_failures--;
+        return false;
+    }
+
+    kernel_mutex_lock(m);
+    return true;
+}
+
+void kernel_mutex_unlock(struct kernel_mutex *m)
+{
+    assert(m->owner);
+    m->owner = NULL;
+}
+
+void thread_sleep(uint32_t ms)
+{
+    (void)ms;
+}
+
+void thread_yield(void)
+{
+}
+
+int getchar_timeout_us(uint32_t timeout_us)
+{
+    (void)timeout_us;
+    return -1;
+}
+
+void *kernel_shared_memory(size_t *size)
+{
+    if (size)
+    {
+        *size = KERNEL_SHARED_SIZE - KERNEL_SHARED_RESERVED_SIZE;
+    }
+
+    return shared + KERNEL_SHARED_RESERVED_SIZE;
+}
+
+void kernel_console_write(const char *text)
+{
+    collect("%s", text);
+}
+
+void kernel_console_drain(void)
+{
+    if (pending_output)
+    {
+        collect("%s", pending_output);
+        pending_output = NULL;
+    }
+}
 
 // Stand-ins for the apps: `echo` is a shell app, `fg` starts a foreground app
-bool apps_command(int argc, char **argv)
+bool process_command(int argc, char **argv)
 {
     if (strcmp(argv[0], "fg") == 0)
     {
         foreground = true;
         return true;
     }
+
     if (strcmp(argv[0], "echo") != 0)
     {
         return false;
     }
+
     calls++;
     arguments = argc;
     if (argc > 1)
     {
         snprintf(first_argument, sizeof first_argument, "%s", argv[1]);
     }
+
     console_write("ok\n");
     return true;
 }
 
-bool apps_input(int character)
+bool process_input(int character)
 {
     if (foreground)
     {
         foreground_keys++;
         last_foreground_key = character;
     }
+
     return foreground;
 }
 
-void apps_poll(void) {}
-bool apps_foreground_running(void) { return foreground; }
+void process_poll(void)
+{
+}
+
+bool process_foreground_running(void)
+{
+    return foreground;
+}
 
 static void reset(void)
 {
@@ -117,6 +188,7 @@ int main(void)
     {
         turn('a');
     }
+
     type("ignored\r\n");
     assert(calls == 0 && strstr(output, "line too long\n> "));
     type("echo\n");
@@ -148,6 +220,19 @@ int main(void)
     assert(strcmp(output, "fg\n> ") == 0);
     type("echo\n");
     assert(calls == 1);
+
+    reset();
+    foreground = false;
+    prompt_shown = false;
+    pending_output = "dmesg output\n";
+    turn(-1);
+    assert(strcmp(output, "dmesg output\n> ") == 0);
+    reset();
+    lock_failures = 1;
+    pending_output = "queued while locked\n";
+    console_lock();
+    assert(strcmp(output, "queued while locked\n") == 0);
+    console_unlock();
 
     // The Enter that starts a foreground app is CR LF on some terminals. The
     // LF is not passed on to the app; a later Enter is, as one character.

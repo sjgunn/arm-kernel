@@ -1,38 +1,44 @@
-#include "apps.h"
+#include "../process.h"
+#include <stdlib.h>
 
-static void run(struct app_context *context)
+static int main(int argc, char **argv)
 {
-    if (context->argc < 2)
+    if (argc < 2)
     {
-        app_printf(context, "usage: run [--stack <128-65536>] <app> [args]\n");
-        return;
+        process_printf(app_run.usage);
+        return EXIT_FAILURE;
     }
 
     size_t stack = 0;
-    int consumed = apps_stack_args(context->argc - 1, context->argv + 1, &stack);
-    if (consumed < 0 || context->argc < 2 + consumed)
+    int consumed = process_stack_args(argc - 1, argv + 1, &stack);
+    if (consumed < 0 || argc < 2 + consumed)
     {
-        app_printf(context, "usage: run [--stack <128-65536>] <app> [args]\n");
-        return;
+        process_printf(app_run.usage);
+        return EXIT_FAILURE;
     }
 
-    const char *name = context->argv[1 + consumed];
-    bool from_console = !context->session;
-    uint32_t id = apps_launch_sized(name, context->argc - 1 - consumed, context->argv + 1 + consumed, false, from_console, stack);
+    const char *name = argv[1 + consumed];
+    bool from_console = !process_id();
+    uint32_t id = process_launch_sized(name, argc - 1 - consumed, argv + 1 + consumed, false, from_console, stack);
     if (id)
     {
-        app_printf(context, "started %s (id %lu)\n", name, id);
+        char arguments[CONSOLE_LINE_SIZE + sizeof "args "];
+        process_format_args(argc - 1 - consumed, argv + 1 + consumed, arguments, sizeof arguments);
+        process_printf("started %s (pid %lu) with %s\n", name, (unsigned long)id, arguments);
     }
+
     else if (!from_console)
     {
-        app_printf(context, "could not start %s\n", name);
+        process_printf("could not start %s\n", name);
     }
+
+    return EXIT_SUCCESS;
 }
 
-const struct app app_run = {
+const struct process app_run = {
     .name = "run",
-    .help = "[--stack bytes] <app> [args]: start in the background",
-    .usage = "usage: run [--stack <128-65536>] <app> [args]\n",
+    .help = "[--stack bytes] <process> [args]: start in the background",
+    .usage = "usage: run [--stack <bytes>] <process> [args]\n",
     .shell = true,
-    .entry = run,
+    .entry = main,
 };

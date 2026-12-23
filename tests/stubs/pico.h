@@ -4,6 +4,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define panic(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); abort(); } while (0)
+#define panic(...)                    \
+    do                                \
+    {                                 \
+        fprintf(stderr, __VA_ARGS__); \
+        fprintf(stderr, "\n");        \
+        abort();                      \
+    } while (0)
 
 #endif

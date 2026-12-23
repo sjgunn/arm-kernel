@@ -7,34 +7,41 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#include "apps/apps.h"
+#include "process.h"
 #include "kernel.h"
 #include "pico/stdlib.h"
 
 #define IDLE_SLEEP_MS 10 // how long the thread sleeps when no key is waiting
 
-static struct kernel_mutex output_mutex; // the console lock
-
 static char line[CONSOLE_LINE_SIZE + 1]; // the command line typed so far
-static size_t length;                    // how many characters are in it
-static bool line_too_long;               // more was typed than fits, so Enter will throw the line away
-static bool after_cr;                    // the last character received was CR
-static int escape;                       // place in an escape sequence: 0 not in one, 1 after ESC, 2 after ESC [
-static bool prompt_shown;                // the prompt is on screen, waiting for a command
+static size_t length; // how many characters are in it
+static bool line_too_long; // more was typed than fits, so Enter will throw the line away
+static bool after_cr; // the last character received was CR
+static int escape; // place in an escape sequence: 0 not in one, 1 after ESC, 2 after ESC [
+static bool prompt_shown; // the prompt is on screen, waiting for a command
+
+static struct kernel_mutex *output_mutex(void)
+{
+    return (struct kernel_mutex *)((uint8_t *)kernel_shared_memory(NULL) - KERNEL_SHARED_RESERVED_SIZE);
+}
 
 void console_lock(void)
 {
-    kernel_mutex_lock(&output_mutex);
+    while (!kernel_mutex_try_lock(output_mutex()))
+    {
+        kernel_console_drain();
+        thread_yield();
+    }
 }
 
 void console_unlock(void)
 {
-    kernel_mutex_unlock(&output_mutex);
+    kernel_mutex_unlock(output_mutex());
 }
 
 void console_write(const char *text)
 {
-    printf("%s", text);
+    kernel_console_write(text);
 }
 
 void console_printf(const char *format, ...)
@@ -49,6 +56,7 @@ void console_printf(const char *format, ...)
         console_write("console: output too long\n");
         return;
     }
+
     console_write(text);
 }
 
@@ -65,14 +73,17 @@ static int split_line(char **argv)
         {
             *p++ = '\0';
         }
+
         if (!*p)
         {
             return argc;
         }
+
         if (argc == CONSOLE_MAX_ARGS)
         {
             return -1;
         }
+
         argv[argc++] = p;
         while (*p && *p != ' ' && *p != '\t')
         {
@@ -89,7 +100,8 @@ static void run_line(void)
     {
         console_printf("too many arguments (max %d)\n", CONSOLE_MAX_ARGS - 1);
     }
-    else if (argc > 0 && !apps_command(argc, argv))
+
+    else if (argc > 0 && !process_command(argc, argv))
     {
         console_printf("unknown command: %s (try help)\n", argv[0]);
     }
@@ -102,11 +114,13 @@ static void enter(void)
     {
         console_write("line too long\n");
     }
+
     else
     {
         line[length] = '\0';
         run_line();
     }
+
     length = 0;
     line_too_long = false;
     escape = 0;
@@ -123,19 +137,23 @@ static bool skip_escape_sequence(int character)
         escape = 1;
         return true;
     }
+
     if (escape == 1)
     {
         escape = character == '[' ? 2 : 0;
         return true;
     }
+
     if (escape == 2)
     {
         if (character >= 0x40 && character <= 0x7e)
         {
             escape = 0;
         }
+
         return true;
     }
+
     return false;
 }
 
@@ -160,6 +178,7 @@ static void key(int character)
             length--;
             console_write("\b \b"); // step back, blank the character, step back again
         }
+
         return;
     }
 
@@ -168,24 +187,27 @@ static void key(int character)
     {
         return;
     }
+
     if (length == CONSOLE_LINE_SIZE)
     {
         line_too_long = true;
         return;
     }
+
     line[length++] = (char)character;
     char echo[] = {(char)character, '\0'};
     console_write(echo);
 }
 
-// Show the prompt, unless it is already showing or an app has the
+// Show the prompt, unless it is already showing or a process has the
 // foreground. Calling this after anything that might have changed either
 // is all it takes to bring the prompt back at the right moments: after a
-// command has run, and after a foreground app has ended.
+// command has run, and after a foreground process has ended.
 static void show_prompt(void)
 {
-    if (!prompt_shown && !apps_foreground_running())
+    if (!prompt_shown && !process_foreground_running())
     {
+        kernel_console_drain();
         console_write("> ");
         prompt_shown = true;
     }
@@ -208,13 +230,13 @@ static void turn(int character)
         }
     }
 
-    // A foreground app takes the keys; otherwise they edit the command line
-    if (character >= 0 && !apps_input(character))
+    // A foreground process takes the keys; otherwise they edit the command line
+    if (character >= 0 && !process_input(character))
     {
         key(character);
     }
 
-    apps_poll();
+    process_poll();
     show_prompt();
 }
 
@@ -226,14 +248,17 @@ void console_thread(void *arg)
     console_write("multi console (type help)\n");
     show_prompt();
     console_unlock();
+    kernel_console_drain();
 
     for (;;)
     {
+        kernel_console_drain();
         int character = getchar_timeout_us(0); // negative if no key is waiting
 
         console_lock();
         turn(character);
         console_unlock();
+        kernel_console_drain();
 
         if (character < 0)
         {

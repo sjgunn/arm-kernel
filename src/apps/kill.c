@@ -1,44 +1,48 @@
-#include "apps.h"
-
+#include "../process.h"
+#include <stdlib.h>
 #include <string.h>
 
-static void kill_app(struct app_context *context)
+static int main(int argc, char **argv)
 {
     uint32_t id;
-    bool force = context->argc == 3 && strcmp(context->argv[1], "-9") == 0;
-    if ((context->argc != 2 && !force) || !app_parse_int(context->argv[force ? 2 : 1], &id))
+    bool force = argc == 3 && strcmp(argv[1], "-9") == 0;
+    if ((argc != 2 && !force) || !process_parse_int(argv[force ? 2 : 1], &id))
     {
-        app_printf(context, app_kill_command.usage);
-        return;
+        process_printf(app_kill.usage);
+        return EXIT_FAILURE;
     }
 
-    if (id == 1 || app_thread_idle(id))
+    if (kernel_process_service(id) || process_is_idle(id))
     {
-        app_printf(context, "Cannot kill a system thread\n");
-        return;
+        process_printf("Cannot kill a system process\n");
+        return EXIT_FAILURE;
     }
 
-    if (force ? app_kill(id) : app_cancel(id))
+    if (force ? process_kill(id) : process_cancel(id))
     {
         if (force)
         {
-            app_printf(context, "Killed thread %lu\n", id);
+            process_printf("Killed process %lu\n", (unsigned long)id);
         }
+
         else
         {
-            app_printf(context, "Stop requested for thread %lu\n", id);
+            process_printf("Stop requested for process %lu\n", (unsigned long)id);
         }
     }
+
     else
     {
-        app_printf(context, "Thread %lu not found\n", id);
+        process_printf("Process %lu not found\n", (unsigned long)id);
     }
+
+    return EXIT_SUCCESS;
 }
 
-const struct app app_kill_command = {
+const struct process app_kill = {
     .name = "kill",
-    .help = "[-9] <tid>: request a stop; -9 forces it",
-    .usage = "usage: kill [-9] <tid>\n",
+    .help = "[-9] <pid>: request a stop; -9 forces it",
+    .usage = "usage: kill [-9] <pid>\n",
     .shell = true,
-    .entry = kill_app,
+    .entry = main,
 };

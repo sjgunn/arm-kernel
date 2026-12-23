@@ -17,25 +17,127 @@ void *arch_init_stack(void *top, void (*entry)(void *), void *arg)
     return (uint8_t *)top - 84;
 }
 
-bool arch_sp_is_below(const void *sp, const void *limit) { return sp < limit; }
-void arch_pend_switch(void) { if (leave) longjmp(switched, 1); }
-void arch_start(void) { abort(); }
-unsigned arch_core(void) { return core; }
-uint32_t arch_heap_size(void) { return 200000; }
-void arch_cpu_info(struct cpu_info *info) { (void)info; }
-uint32_t arch_micros(void) { static uint32_t t; return ++t; }
-void arch_idle(void) {}
-void arch_wake_cores(void) {}
-uint32_t arch_lock(void) { return 0; }
-void arch_unlock(uint32_t previous) { (void)previous; }
+bool arch_sp_is_below(const void *sp, const void *limit)
+{
+    return sp < limit;
+}
 
-static void entry(void *arg) { (void)arg; }
+void arch_pend_switch(void)
+{
+    if (leave)
+    {
+        longjmp(switched, 1);
+    }
+}
+
+void arch_start(void)
+{
+    abort();
+}
+
+unsigned arch_core(void)
+{
+    return core;
+}
+
+uint32_t arch_heap_size(void)
+{
+    return 200000;
+}
+
+void arch_kernel_stack_info(unsigned core, uint32_t *size, uint32_t *used)
+{
+    *size = 2048;
+    *used = core == arch_core() ? 128 : 0;
+}
+
+void arch_cpu_info(struct cpu_info *info)
+{
+    (void)info;
+}
+
+uint32_t arch_micros(void)
+{
+    static uint32_t t;
+    return ++t;
+}
+
+void arch_idle(void)
+{
+}
+
+void arch_wake_cores(void)
+{
+}
+
+bool arch_privileged(void)
+{
+    return true;
+}
+
+void arch_set_privilege(bool privileged)
+{
+    (void)privileged;
+}
+
+void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap, size_t heap_size)
+{
+    (void)stack;
+    (void)stack_size;
+    (void)heap;
+    (void)heap_size;
+}
+
+bool arch_flash_contains(uintptr_t address, size_t size)
+{
+    (void)address;
+    (void)size;
+    return true;
+}
+
+void arch_usbboot(void)
+{
+    abort();
+}
+
+uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
+{
+    (void)n;
+    (void)a;
+    (void)b;
+    (void)c;
+    abort();
+}
+
+uint32_t arch_lock(void)
+{
+    return 0;
+}
+
+void arch_unlock(uint32_t previous)
+{
+    (void)previous;
+}
+
+uint32_t arch_heap_lock(void)
+{
+    return 0;
+}
+
+void arch_heap_unlock(uint32_t previous)
+{
+    (void)previous;
+}
+
+static void entry(void *arg)
+{
+    (void)arg;
+}
 
 static uint32_t create(const char *name)
 {
-    uint32_t id = 99;
-    assert(thread_create_sized_id(name, entry, NULL, 256, &id));
-    assert(id && id != 99);
+    uint32_t id = process_create_sized(name, entry, NULL, 256);
+    assert(id);
     return id;
 }
 
@@ -43,8 +145,12 @@ static unsigned slot(uint32_t id)
 {
     for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
     {
-        if (threads[i].id == id) return i;
+        if (threads[i].id == id)
+        {
+            return i;
+        }
     }
+
     assert(!"missing thread");
     return 0;
 }
@@ -58,17 +164,15 @@ int main(void)
     assert(thread_current_id() == 0);
 
     uint32_t reserved = 0;
-    for (unsigned i = 2; i < KERNEL_MAX_THREADS - 1; i++)
+    for (unsigned i = 2; i < KERNEL_MAX_PROCESSES; i++)
     {
-        assert(thread_create_sized_id_reserve("R", entry, NULL, 256, &reserved, 1));
+        reserved = process_create_sized("R", entry, NULL, 256);
         assert(reserved);
     }
-    assert(!thread_create_sized_id_reserve("R", entry, NULL, 256, &reserved, 1));
-    assert(reserved == 0);
-    assert(thread_create_sized_id_reserve("R", entry, NULL, 256, &reserved, 0));
-    assert(reserved);
+
+    assert(!process_create_sized("R", entry, NULL, 256));
     assert(thread_kill(reserved));
-    for (unsigned i = 2; i < KERNEL_MAX_THREADS - 1; i++)
+    for (unsigned i = 2; i < KERNEL_MAX_PROCESSES - 1; i++)
     {
         assert(thread_kill(threads[i].id));
     }
@@ -118,7 +222,11 @@ int main(void)
     kernel_current[0] = &threads[w_slot];
     static struct kernel_semaphore semaphore;
     leave = true;
-    if (!setjmp(switched)) kernel_semaphore_wait_cancelable(&semaphore);
+    if (!setjmp(switched))
+    {
+        kernel_semaphore_wait_cancelable(&semaphore);
+    }
+
     leave = false;
     assert(threads[w_slot].state == THREAD_BLOCKED);
     core = 1;
@@ -135,7 +243,11 @@ int main(void)
     static struct kernel_mutex mutex;
     mutex.owner = &idle[0];
     leave = true;
-    if (!setjmp(switched)) kernel_mutex_lock_cancelable(&mutex);
+    if (!setjmp(switched))
+    {
+        kernel_mutex_lock_cancelable(&mutex);
+    }
+
     leave = false;
     assert(threads[m_slot].state == THREAD_BLOCKED);
     core = 1;
@@ -164,19 +276,26 @@ int main(void)
         heap_operation_end();
         assert(!"heap operation did not finish cancellation");
     }
+
     leave = false;
     assert(!thread_exists(h) && !threads[h_slot].heap_operation);
     kernel_current[0] = NULL;
 
     uint32_t overflow = create("O");
     unsigned overflow_slot = slot(overflow);
-    threads[overflow_slot].state = THREAD_OVERFLOWED;
+    kernel_current[0] = &threads[overflow_slot];
+    threads[overflow_slot].on_core = true;
+    ((uint8_t *)threads[overflow_slot].stack_limit)[0] = 0;
+    kernel_pick_next();
+    assert(threads[overflow_slot].state == THREAD_UNUSED);
     assert(!thread_exists(overflow));
-    uint32_t quarantined = heap_quarantined;
-    assert(thread_kill(overflow));
-    assert(!thread_exists(overflow) && threads[overflow_slot].stack_limit == NULL);
-    assert(heap_quarantined == quarantined + 256);
     assert(!thread_kill(overflow));
+    assert(threads[overflow_slot].stack_limit);
+    struct heap_info heap;
+    kernel_heap_info(&heap);
+    assert(heap.quarantined == 0 && !threads[overflow_slot].stack_limit);
+    assert(!thread_kill(overflow));
+    kernel_current[0] = NULL;
 
     init_thread(&idle[0], "idle0", idle_stack[0], sizeof idle_stack[0], entry, NULL);
     assert(thread_exists(idle[0].id));
@@ -207,8 +326,13 @@ int main(void)
         thread_kill(f);
         assert(!"self kill did not switch away");
     }
+
     leave = false;
     assert(!thread_exists(f));
+
+    uint32_t service = kernel_service_create("service", entry, NULL, 256);
+    assert(service && kernel_process_service(service));
+    assert(!process_kill(service) && !process_cancel(service));
 
     puts("kernel kill tests passed");
     return 0;
