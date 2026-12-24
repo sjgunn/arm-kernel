@@ -11,7 +11,7 @@ AllowShortBlocksOnASingleLine: Never
 AllowShortFunctionsOnASingleLine: None
 AlignConsecutiveAssignments: false
 AlignConsecutiveDeclarations: false
-AlignTrailingComments: false
+AlignTrailingComments: true
 PointerAlignment: Right
 SortIncludes: false
 ReflowComments: false

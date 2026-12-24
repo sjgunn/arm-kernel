@@ -12,21 +12,21 @@
 #include "arch.h"
 #include "pico.h"
 
-#define IDLE_STACK_SIZE 128 // Dedicated stack size for each idle thread.
-#define MIN_STACK_SIZE 128 // Minimum requested thread stack size.
-#define DMESG_RING_BUFFER_SIZE 32000 // Fixed size of the packed kernel message ring.
-#define FAULT_CFSR_IACCVIOL (1u << 0) // Fault cfsr iaccviol.
-#define FAULT_CFSR_DACCVIOL (1u << 1) // Fault cfsr daccviol.
-#define FAULT_CFSR_MUNSTKERR (1u << 3) // Fault cfsr munstkerr.
-#define FAULT_CFSR_MSTKERR (1u << 4) // Fault cfsr mstkerr.
-#define FAULT_CFSR_MMARVALID (1u << 7) // Fault cfsr mmarvalid.
-#define FAULT_CFSR_STKOF (1u << 20) // Fault cfsr stkof.
-#define FAULT_CFSR_DIVBYZERO (1u << 25) // Fault cfsr divbyzero.
+#define IDLE_STACK_SIZE 128                                                                                         // Dedicated stack size for each idle thread.
+#define MIN_STACK_SIZE 128                                                                                          // Minimum requested thread stack size.
+#define DMESG_RING_BUFFER_SIZE 32000                                                                                // Fixed size of the packed kernel message ring.
+#define FAULT_CFSR_IACCVIOL (1u << 0)                                                                               // Fault cfsr iaccviol.
+#define FAULT_CFSR_DACCVIOL (1u << 1)                                                                               // Fault cfsr daccviol.
+#define FAULT_CFSR_MUNSTKERR (1u << 3)                                                                              // Fault cfsr munstkerr.
+#define FAULT_CFSR_MSTKERR (1u << 4)                                                                                // Fault cfsr mstkerr.
+#define FAULT_CFSR_MMARVALID (1u << 7)                                                                              // Fault cfsr mmarvalid.
+#define FAULT_CFSR_STKOF (1u << 20)                                                                                 // Fault cfsr stkof.
+#define FAULT_CFSR_DIVBYZERO (1u << 25)                                                                             // Fault cfsr divbyzero.
 #define CALL(number, a, b, c) arch_syscall(KERNEL_SYSCALL_##number, (uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c)) // Issue a typed SVC through the architecture layer.
-#define CONSOLE_INVALID (UINTPTR_MAX) // Sentinel for invalid console output.
-#define KERNEL_ALARMS 8 // Maximum simultaneous process-owned hardware alarms.
-#define STACK_FILL 0xa5 // Byte written into unused stack memory.
-#define STACK_GUARD_BYTES 16 // Lowest stack bytes checked for overflow.
+#define CONSOLE_INVALID (UINTPTR_MAX)                                                                               // Sentinel for invalid console output.
+#define KERNEL_ALARMS 8                                                                                             // Maximum simultaneous process-owned hardware alarms.
+#define STACK_FILL 0xa5                                                                                             // Byte written into unused stack memory.
+#define STACK_GUARD_BYTES 16                                                                                        // Lowest stack bytes checked for overflow.
 
 _Static_assert(offsetof(struct thread, sp) == ARCH_THREAD_SP_OFFSET, "struct thread layout must match arch.h");
 _Static_assert(offsetof(struct thread, stack_limit) == ARCH_THREAD_STACK_LIMIT_OFFSET, "struct thread layout must match arch.h");
@@ -42,11 +42,11 @@ _Static_assert(SHARED_POOL_SIZE >= SHARED_VALUE_HEADER_SIZE + 1, "shared pool mu
  */
 struct process_create_args
 {
-    const char *name; // Name copied or referenced by this object.
+    const char *name;      // Name copied or referenced by this object.
     process_entry_t entry; // Function executed when the process or thread starts.
-    void *arg; // Opaque argument passed to the entry function.
-    size_t stack_size; // Stack size in bytes.
-    size_t heap_size; // Private heap capacity in bytes.
+    void *arg;             // Opaque argument passed to the entry function.
+    size_t stack_size;     // Stack size in bytes.
+    size_t heap_size;      // Private heap capacity in bytes.
 };
 
 /**
@@ -54,10 +54,10 @@ struct process_create_args
  */
 struct thread_spawn_args
 {
-    const char *name; // Name copied or referenced by this object.
+    const char *name;      // Name copied or referenced by this object.
     process_entry_t entry; // Function executed when the process or thread starts.
-    void *arg; // Opaque argument passed to the entry function.
-    size_t stack_size; // Stack size in bytes.
+    void *arg;             // Opaque argument passed to the entry function.
+    size_t stack_size;     // Stack size in bytes.
 };
 
 static struct thread *create_process(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size, uint32_t *id, bool service);
@@ -76,46 +76,46 @@ static unsigned syscall_semaphore_wait(struct kernel_semaphore *s, bool cancelab
 static struct thread threads[KERNEL_MAX_PROCESSES]; // Scheduler slots for process and nested-thread contexts.
 static uint8_t shared_memory[KERNEL_SHARED_SIZE] __attribute__((aligned(32)));
 static uint8_t shared_pool[SHARED_POOL_SIZE] __attribute__((aligned(4)));
-static size_t shared_pool_used; // Bytes currently used by the packed shared pool.
-static uint32_t shared_pool_count; // Number of registered shared values.
+static size_t shared_pool_used;      // Bytes currently used by the packed shared pool.
+static uint32_t shared_pool_count;   // Number of registered shared values.
 static uint8_t console_output[8192]; // Kernel queue for unprivileged console output.
-static size_t console_head; // Next queued console byte to drain.
-static size_t console_tail; // Next queued console byte to write.
+static size_t console_head;          // Next queued console byte to drain.
+static size_t console_tail;          // Next queued console byte to write.
 
 /**
  * @brief Process-owned repeating hardware alarm and waiter semaphore.
  */
 struct kernel_alarm
 {
-    uint32_t id; // Unique identifier for this object or scheduler entry.
-    uint32_t owner; // Owning thread or process identifier.
-    uint32_t period_ms; // Repeating interval in milliseconds.
-    int32_t hardware_id; // SDK hardware alarm handle.
+    uint32_t id;                    // Unique identifier for this object or scheduler entry.
+    uint32_t owner;                 // Owning thread or process identifier.
+    uint32_t period_ms;             // Repeating interval in milliseconds.
+    int32_t hardware_id;            // SDK hardware alarm handle.
     struct kernel_semaphore signal; // Semaphore used to wake waiters.
 };
 
 static struct kernel_alarm alarms[KERNEL_ALARMS]; // Process-owned repeating hardware alarm descriptors.
-static uint32_t last_alarm_id; // Last generated alarm token.
-static struct thread idle[KERNEL_CORES]; // Whether this entry is a kernel idle thread.
+static uint32_t last_alarm_id;                    // Last generated alarm token.
+static struct thread idle[KERNEL_CORES];          // Whether this entry is a kernel idle thread.
 static uint8_t idle_stack[KERNEL_CORES][IDLE_STACK_SIZE] __attribute__((aligned(8)));
-static unsigned last_slot = KERNEL_MAX_PROCESSES - 1; // Round-robin cursor shared by both cores.
-static uint32_t ticks; // the kernel's clock: core 0's timer interrupts so far
-static uint64_t uptime_ticks; // does not wrap with ticks; for thread ages
-static uint32_t last_id; // the id given to the most recently created thread
+static unsigned last_slot = KERNEL_MAX_PROCESSES - 1;           // Round-robin cursor shared by both cores.
+static uint32_t ticks;                                          // the kernel's clock: core 0's timer interrupts so far
+static uint64_t uptime_ticks;                                   // does not wrap with ticks; for thread ages
+static uint32_t last_id;                                        // the id given to the most recently created thread
 static uint8_t dmesg_ring_buffer[DMESG_RING_BUFFER_SIZE] = {0}; // Packed circular kernel message buffer.
-static uint64_t dmesg_start; // position of the oldest message still in the buffer
-static uint64_t dmesg_end; // position the next message will be written at
-static bool started = false; // Whether the scheduler has started.
+static uint64_t dmesg_start;                                    // position of the oldest message still in the buffer
+static uint64_t dmesg_end;                                      // position the next message will be written at
+static bool started = false;                                    // Whether the scheduler has started.
 
 /**
  * @brief Packed kernel message ring header.
  */
 struct message_header
 {
-    uint16_t size; // bytes the whole message takes, this header included
-    uint8_t severity; // an enum severity
+    uint16_t size;           // bytes the whole message takes, this header included
+    uint8_t severity;        // an enum severity
     uint8_t category_length; // characters of category; the rest of the message is text
-    uint32_t tick; // when it was written
+    uint32_t tick;           // when it was written
 };
 
 _Static_assert(DMESG_RING_BUFFER_SIZE >= sizeof(struct message_header) + KERNEL_MESSAGE_CATEGORY_SIZE + KERNEL_MESSAGE_TEXT_SIZE, "the message buffer must have room for the longest message");
@@ -126,21 +126,21 @@ _Static_assert(DMESG_RING_BUFFER_SIZE >= sizeof(struct message_header) + KERNEL_
 struct heap_block
 {
     struct thread *owner; // Owning thread or process identifier.
-    uint32_t owner_id; // Saved owner ID to detect slot reuse.
-    uintptr_t start; // Start address or timestamp, according to the containing object.
-    size_t size; // Size in bytes.
-    size_t requested; // Number of bytes requested by the caller.
-    bool allocated; // Whether this block is currently allocated.
+    uint32_t owner_id;    // Saved owner ID to detect slot reuse.
+    uintptr_t start;      // Start address or timestamp, according to the containing object.
+    size_t size;          // Size in bytes.
+    size_t requested;     // Number of bytes requested by the caller.
+    bool allocated;       // Whether this block is currently allocated.
 };
 
-static struct kernel_mutex heap_mutex; // one thread at a time in malloc() and free()
+static struct kernel_mutex heap_mutex;                        // one thread at a time in malloc() and free()
 static struct heap_block heap_blocks[KERNEL_MAX_HEAP_BLOCKS]; // Kernel-owned heap block descriptors.
-static uint32_t heap_used; // Currently charged heap and stack bytes.
-static uint32_t heap_peak; // Peak charged heap and stack bytes.
-static uint32_t heap_stack_bytes; // how much of heap_used is thread stacks
-static uint32_t thread_stack_bytes; // Nested-thread stacks outside process arenas.
-static uint32_t arena_bytes; // Total allocated process arena bytes.
-static uint32_t kernel_stack_peak[KERNEL_CORES]; // Observed kernel stack high-water marks per core.
+static uint32_t heap_used;                                    // Currently charged heap and stack bytes.
+static uint32_t heap_peak;                                    // Peak charged heap and stack bytes.
+static uint32_t heap_stack_bytes;                             // how much of heap_used is thread stacks
+static uint32_t thread_stack_bytes;                           // Nested-thread stacks outside process arenas.
+static uint32_t arena_bytes;                                  // Total allocated process arena bytes.
+static uint32_t kernel_stack_peak[KERNEL_CORES];              // Observed kernel stack high-water marks per core.
 struct thread *kernel_current[KERNEL_CORES];
 
 /**
@@ -1978,7 +1978,7 @@ static uint32_t process_create_impl(const char *name, process_entry_t entry, voi
  */
 static uint32_t stack_peak(const uint8_t *bottom, uint32_t size)
 {
-    uint32_t untouched = 0; // Untouched.
+    uint32_t untouched = 0;                                   // Untouched.
     const uint32_t fill = (uint32_t)STACK_FILL * 0x01010101u; // Fill.
     while (untouched + sizeof fill <= size)
     {
@@ -2009,7 +2009,7 @@ static uint32_t stack_peak(const uint8_t *bottom, uint32_t size)
 static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
 {
     const uint8_t *stack_bottom[KERNEL_MAX_PROCESS_INFO]; // Stack bottom.
-    unsigned count = 0; // Successful publications, or number of entries according to context.
+    unsigned count = 0;                                   // Successful publications, or number of entries according to context.
 
     if (max > KERNEL_MAX_PROCESS_INFO)
     {
@@ -2020,7 +2020,7 @@ static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
     uint32_t heap_lock = arch_heap_lock(); // Heap lock.
     kernel_mutex_lock_impl(&heap_mutex);
     // Locked so that the whole snapshot is of one instant
-    uint32_t lock = arch_lock(); // Lock.
+    uint32_t lock = arch_lock();  // Lock.
     uint32_t now = arch_micros(); // Now.
     for (unsigned i = 0; i < KERNEL_MAX_PROCESSES + KERNEL_CORES && count < max; i++)
     {
@@ -2105,7 +2105,7 @@ static void kernel_cpu_info_impl(struct cpu_info *info)
  */
 static void ring_write(uint64_t position, const void *data, size_t size)
 {
-    const uint8_t *bytes = data; // Bytes.
+    const uint8_t *bytes = data;                                // Bytes.
     size_t index = (size_t)(position % DMESG_RING_BUFFER_SIZE); // Zero-based registration index.
     for (size_t i = 0; i < size; i++)
     {
@@ -2126,7 +2126,7 @@ static void ring_write(uint64_t position, const void *data, size_t size)
  */
 static void ring_read(uint64_t position, void *data, size_t size)
 {
-    uint8_t *bytes = data; // Bytes.
+    uint8_t *bytes = data;                                      // Bytes.
     size_t index = (size_t)(position % DMESG_RING_BUFFER_SIZE); // Zero-based registration index.
     for (size_t i = 0; i < size; i++)
     {
@@ -2165,7 +2165,7 @@ static size_t length_up_to(const char *text, size_t limit)
 static void kernel_message_text_impl(const char *category, enum severity severity, const char *message)
 {
     size_t category_length = length_up_to(category, KERNEL_MESSAGE_CATEGORY_SIZE - 1); // Number of category bytes in this packed message.
-    size_t text_length = length_up_to(message, KERNEL_MESSAGE_TEXT_SIZE - 1); // Text length.
+    size_t text_length = length_up_to(message, KERNEL_MESSAGE_TEXT_SIZE - 1);          // Text length.
     struct message_header header = {
         .size = (uint16_t)(sizeof header + category_length + text_length),
         .severity = (uint8_t)severity,
@@ -2452,7 +2452,7 @@ static enum shared_status shared_register_impl(const char *key, enum shared_type
         return SHARED_TOO_LARGE;
     }
 
-    uint32_t lock = arch_lock(); // Lock.
+    uint32_t lock = arch_lock();                          // Lock.
     struct shared_memory_value *entry = shared_find(key); // Function executed when the process or thread starts.
     if (entry)
     {
@@ -2500,7 +2500,7 @@ static enum shared_status shared_publish_impl(const char *key, const void *value
         return SHARED_TOO_LARGE;
     }
 
-    uint32_t lock = arch_lock(); // Lock.
+    uint32_t lock = arch_lock();                          // Lock.
     struct shared_memory_value *entry = shared_find(key); // Function executed when the process or thread starts.
     if (!entry)
     {
@@ -2583,7 +2583,7 @@ static enum shared_status shared_read_impl(const char *key, struct shared_memory
         return SHARED_INVALID;
     }
 
-    uint32_t lock = arch_lock(); // Lock.
+    uint32_t lock = arch_lock();                                              // Lock.
     enum shared_status status = shared_copy(shared_find(key), out, capacity); // Status.
     arch_unlock(lock);
     return status;
@@ -2598,7 +2598,7 @@ static enum shared_status shared_read_impl(const char *key, struct shared_memory
  */
 static enum shared_status shared_snapshot_impl(uint32_t index, struct shared_memory_value *out, size_t capacity)
 {
-    uint32_t lock = arch_lock(); // Lock.
+    uint32_t lock = arch_lock();                                                    // Lock.
     enum shared_status status = shared_copy(shared_at_index(index), out, capacity); // Status.
     arch_unlock(lock);
     return status;
@@ -2635,7 +2635,7 @@ static enum shared_status shared_info_impl(struct shared_pool_info *info)
  */
 static size_t console_queue(const char *text, size_t size)
 {
-    size_t queued = 0; // Queued.
+    size_t queued = 0;           // Queued.
     uint32_t lock = arch_lock(); // Lock.
     while (queued < size)
     {
@@ -3697,11 +3697,11 @@ struct thread *kernel_pick_next(void)
     uint32_t lock = arch_lock(); // Lock.
     unsigned core = arch_core(); // Current or last core, or -1 when not yet run.
     sample_kernel_stack(core);
-    uint32_t now = arch_micros(); // Now.
-    struct thread *next = &idle[core]; // Next.
+    uint32_t now = arch_micros();                 // Now.
+    struct thread *next = &idle[core];            // Next.
     char overflow_name[KERNEL_PROCESS_NAME_SIZE]; // Overflow name.
-    uint32_t overflow_id = 0; // Overflow id.
-    bool woke = false; // Woke.
+    uint32_t overflow_id = 0;                     // Overflow id.
+    bool woke = false;                            // Woke.
 
     if (kernel_current[core] != NULL)
     {
@@ -3784,7 +3784,7 @@ struct thread *kernel_pick_next(void)
 bool kernel_process_fault_details(uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind)
 {
     uint32_t lock = arch_lock(); // Lock.
-    struct thread *t = self(); // T.
+    struct thread *t = self();   // T.
     if (!t || t->privileged || !t->arena)
     {
         arch_unlock(lock);
@@ -3793,7 +3793,7 @@ bool kernel_process_fault_details(uint32_t cfsr, uint32_t address, uint32_t pc, 
 
     char name_storage[KERNEL_PROCESS_NAME_SIZE]; // NUL-terminated copy of the scheduler name.
     copy_process_name(name_storage, t->name);
-    uint32_t id = t->id; // Unique identifier for this object or scheduler entry.
+    uint32_t id = t->id;                                       // Unique identifier for this object or scheduler entry.
     const char *reason = fault_reason(t, cfsr, address, kind); // Reason.
     arch_unlock(lock);
     report_process_fault(name_storage, id, cfsr, address, pc, kind, reason);
@@ -3841,9 +3841,9 @@ void *process_storage(void)
         return (void *)CALL(STORAGE_GET, 0, 0, 0);
     }
 
-    uint32_t lock = arch_lock(); // Lock.
-    struct thread *t = self(); // T.
-    struct thread *owner = process_owner(t); // Owning thread or process identifier.
+    uint32_t lock = arch_lock();                   // Lock.
+    struct thread *t = self();                     // T.
+    struct thread *owner = process_owner(t);       // Owning thread or process identifier.
     void *storage = owner ? owner->storage : NULL; // Process-owned state retained across repeated invocations.
     arch_unlock(lock);
     return storage; // Process-owned state retained across repeated invocations.
@@ -3862,8 +3862,8 @@ void process_set_storage(void *storage)
         return;
     }
 
-    uint32_t lock = arch_lock(); // Lock.
-    struct thread *t = self(); // T.
+    uint32_t lock = arch_lock();             // Lock.
+    struct thread *t = self();               // T.
     struct thread *owner = process_owner(t); // Owning thread or process identifier.
     if (owner)
     {
@@ -3924,7 +3924,7 @@ uint32_t shared_count(void)
         return CALL(SHARED_COUNT, 0, 0, 0);
     }
 
-    uint32_t lock = arch_lock(); // Lock.
+    uint32_t lock = arch_lock();        // Lock.
     uint32_t count = shared_pool_count; // Successful publications, or number of entries according to context.
     arch_unlock(lock);
     return count; // Successful publications, or number of entries according to context.

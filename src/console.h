@@ -4,8 +4,8 @@
 #ifndef CONSOLE_H
 #define CONSOLE_H // Include guard.
 
-#define CONSOLE_LINE_SIZE 80 // the most characters in one command line
-#define CONSOLE_MAX_ARGS 8 // the most words in one, the process's name included
+#define CONSOLE_LINE_SIZE 80    // the most characters in one command line
+#define CONSOLE_MAX_ARGS 8      // the most words in one, the process's name included
 #define CONSOLE_HISTORY_SIZE 25 // Number of recent commands retained in RAM.
 
 #include <stdbool.h>

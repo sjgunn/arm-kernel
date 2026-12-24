@@ -13,8 +13,8 @@
  */
 struct process_context
 {
-    int argc; // Number of arguments, including the command name.
-    char **argv; // Argument vector for the invocation.
+    int argc;                        // Number of arguments, including the command name.
+    char **argv;                     // Argument vector for the invocation.
     struct process_session *session; // NULL when the console thread is running a shell process directly
 };
 
@@ -25,13 +25,13 @@ typedef int (*process_main_t)(int argc, char **argv);
  */
 struct process
 {
-    const char *name; // Name copied or referenced by this object.
-    const char *help; // Help.
-    const char *usage; // Usage.
-    size_t stack_size; // Stack size in bytes.
-    bool shell; // runs directly in the console, e.g. run and kill
-    bool singleton; // at most one live process for this process
-    process_main_t entry; // Function executed when the process or thread starts.
+    const char *name;      // Name copied or referenced by this object.
+    const char *help;      // Help.
+    const char *usage;     // Usage.
+    size_t stack_size;     // Stack size in bytes.
+    bool shell;            // runs directly in the console, e.g. run and kill
+    bool singleton;        // at most one live process for this process
+    process_main_t entry;  // Function executed when the process or thread starts.
     void (*cleanup)(void); // called when entry returns, not after forced kill
 };
 
@@ -249,20 +249,20 @@ uint32_t process_id(void);
  */
 bool process_is_idle(uint32_t id);
 
-extern const struct process app_help; // App help.
-extern const struct process app_run; // App run.
-extern const struct process app_attach; // App attach.
-extern const struct process app_kill; // App kill.
+extern const struct process app_help;    // App help.
+extern const struct process app_run;     // App run.
+extern const struct process app_attach;  // App attach.
+extern const struct process app_kill;    // App kill.
 extern const struct process app_counter; // App counter.
-extern const struct process app_top; // App top.
-extern const struct process app_blink; // App blink.
-extern const struct process app_reboot; // App reboot.
+extern const struct process app_top;     // App top.
+extern const struct process app_blink;   // App blink.
+extern const struct process app_reboot;  // App reboot.
 extern const struct process app_usbboot; // App usbboot.
-extern const struct process app_thread; // App thread.
-extern const struct process app_dmesg; // App dmesg.
-extern const struct process app_test; // App test.
-extern const struct process app_shared; // App shared.
+extern const struct process app_thread;  // App thread.
+extern const struct process app_dmesg;   // App dmesg.
+extern const struct process app_test;    // App test.
+extern const struct process app_shared;  // App shared.
 extern const struct process app_startup; // App startup.
-extern const struct process app_watch; // App watch.
+extern const struct process app_watch;   // App watch.
 
 #endif

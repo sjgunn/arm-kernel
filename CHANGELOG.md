@@ -55,6 +55,9 @@
 - Moved command registration to `main.c`; registration validates command names
   and entry points before the scheduler starts. Boot diagnostics list the
   registered commands and wrap to the visible terminal width.
+- Renamed the project and firmware target from `multi` to `rp2350_kernel`.
+  Build options now use the `RP2350_KERNEL_` prefix; the console greeting
+  also identifies the new project name.
 - The former optional demo and its `MULTI_DEMO` option are gone. The old
   `bench`, `heap` and standalone `float` apps are not part of the current
   target.

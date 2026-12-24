@@ -9,22 +9,22 @@
 #include <stdint.h>
 #include "shared.h"
 
-#define KERNEL_CORES 2 // RP2350 has two processor cores
+#define KERNEL_CORES 2          // RP2350 has two processor cores
 #define KERNEL_MAX_PROCESSES 32 // Scheduler slots shared by processes and nested threads.
-#define KERNEL_STACK_SIZE 2048 // bytes of stack a process's initial thread gets unless it asks for a different size; a multiple of 8
-#define KERNEL_TICK_MS 1 // time between timer interrupts
+#define KERNEL_STACK_SIZE 2048  // bytes of stack a process's initial thread gets unless it asks for a different size; a multiple of 8
+#define KERNEL_TICK_MS 1        // time between timer interrupts
 #ifndef KERNEL_ARENA_SIZE
 #define KERNEL_ARENA_SIZE 8192 // RAM allocated per process; must be a multiple of 32
 #endif
-#define KERNEL_ARENA_GUARD 32 // Guard bytes below an aligned process stack.
-#define KERNEL_SHARED_SIZE 12288 // Fixed shared RAM size including reserved registry space.
-#define KERNEL_SHARED_RESERVED_SIZE 8192 // console/process state; public shared RAM starts after this
-#define KERNEL_MAX_HEAP_BLOCKS 256 // Maximum private heap block descriptors.
-#define KERNEL_PROCESS_NAME_SIZE 32 // Maximum copied process name size.
-#define KERNEL_SERIAL_SIZE 33 // Serial string capacity including terminator.
+#define KERNEL_ARENA_GUARD 32                                         // Guard bytes below an aligned process stack.
+#define KERNEL_SHARED_SIZE 12288                                      // Fixed shared RAM size including reserved registry space.
+#define KERNEL_SHARED_RESERVED_SIZE 8192                              // console/process state; public shared RAM starts after this
+#define KERNEL_MAX_HEAP_BLOCKS 256                                    // Maximum private heap block descriptors.
+#define KERNEL_PROCESS_NAME_SIZE 32                                   // Maximum copied process name size.
+#define KERNEL_SERIAL_SIZE 33                                         // Serial string capacity including terminator.
 #define KERNEL_MAX_PROCESS_INFO (KERNEL_MAX_PROCESSES + KERNEL_CORES) // Maximum snapshot entries including idle threads.
-#define KERNEL_MESSAGE_CATEGORY_SIZE 16 // Maximum copied message category bytes.
-#define KERNEL_MESSAGE_TEXT_SIZE 128 // Maximum copied message text bytes.
+#define KERNEL_MESSAGE_CATEGORY_SIZE 16                               // Maximum copied message category bytes.
+#define KERNEL_MESSAGE_TEXT_SIZE 128                                  // Maximum copied message text bytes.
 
 typedef void (*process_entry_t)(void *arg);
 
@@ -33,11 +33,11 @@ typedef void (*process_entry_t)(void *arg);
  */
 typedef enum process_state
 {
-    PROCESS_UNUSED, // Slot is free or the thread has ended.
-    PROCESS_READY, // Runnable and waiting for a core.
+    PROCESS_UNUSED,   // Slot is free or the thread has ended.
+    PROCESS_READY,    // Runnable and waiting for a core.
     PROCESS_SLEEPING, // Waiting for a scheduler tick deadline.
-    PROCESS_BLOCKED, // Waiting for a synchronization object.
-    PROCESS_EXITING, // Terminated but still leaving its core.
+    PROCESS_BLOCKED,  // Waiting for a synchronization object.
+    PROCESS_EXITING,  // Terminated but still leaving its core.
 } process_state_t;
 
 /**
@@ -45,7 +45,7 @@ typedef enum process_state
  */
 struct kernel_load
 {
-    uint32_t ticks; // Core-zero scheduler ticks since startup.
+    uint32_t ticks;                 // Core-zero scheduler ticks since startup.
     uint64_t idle_us[KERNEL_CORES]; // measured idle time per core
 };
 
@@ -54,23 +54,23 @@ struct kernel_load
  */
 struct process_info
 {
-    uint32_t id; // unique to this thread: a later thread never gets the same one
-    uint32_t process_id; // owning process; equal to id for its initial thread
-    uint32_t parent_id; // thread that spawned it; zero for initial threads and idle threads
-    const char *name; // Name copied or referenced by this object.
+    uint32_t id;                                 // unique to this thread: a later thread never gets the same one
+    uint32_t process_id;                         // owning process; equal to id for its initial thread
+    uint32_t parent_id;                          // thread that spawned it; zero for initial threads and idle threads
+    const char *name;                            // Name copied or referenced by this object.
     char name_storage[KERNEL_PROCESS_NAME_SIZE]; // NUL-terminated copy of the scheduler name.
-    process_state_t state; // Current scheduler state.
-    bool running; // a core is running it right now
-    bool idle; // one of the cores' idle threads, outside the application thread slots
-    bool cancel_requested; // Whether graceful cancellation was requested.
-    int core; // the core it is on, or was last on; -1 if it has not run yet
-    uint64_t cpu_us; // processor time it has used so far, in microseconds
-    uint64_t cpu_us_core[KERNEL_CORES]; // processor time attributed to each core
-    uint64_t cpu_wait_us; // total time ready but not running; zero for idle threads
-    uint64_t age_us; // time since creation, including sleeping and blocked time
-    uint32_t stack_size; // bytes of stack it was given
-    uint32_t stack_peak; // the most of that it has ever used; equal to stack_size means it overflowed
-    uint32_t heap_bytes; // memory it holds from kernel_malloc()
+    process_state_t state;                       // Current scheduler state.
+    bool running;                                // a core is running it right now
+    bool idle;                                   // one of the cores' idle threads, outside the application thread slots
+    bool cancel_requested;                       // Whether graceful cancellation was requested.
+    int core;                                    // the core it is on, or was last on; -1 if it has not run yet
+    uint64_t cpu_us;                             // processor time it has used so far, in microseconds
+    uint64_t cpu_us_core[KERNEL_CORES];          // processor time attributed to each core
+    uint64_t cpu_wait_us;                        // total time ready but not running; zero for idle threads
+    uint64_t age_us;                             // time since creation, including sleeping and blocked time
+    uint32_t stack_size;                         // bytes of stack it was given
+    uint32_t stack_peak;                         // the most of that it has ever used; equal to stack_size means it overflowed
+    uint32_t heap_bytes;                         // memory it holds from kernel_malloc()
 };
 
 typedef struct process_info process_info_t;
@@ -81,41 +81,41 @@ struct kernel_mutex;
  */
 struct thread
 {
-    void *sp; // saved stack pointer; NULL marks an invalid outgoing stack
-    void *stack_limit; // lowest address of its stack; NULL if the slot has no stack
-    size_t stack_size; // how many bytes of stack there are above that
-    process_state_t state; // Current scheduler state.
-    uint32_t wake_tick; // when a sleeping thread becomes ready again
-    const void *waiting_for; // the mutex or semaphore a blocked thread is waiting for
-    bool on_core; // Whether a core currently owns or is still saving this thread.
-    bool heap_operation; // Whether this thread is inside an allocator operation.
-    bool cancel_pending; // Whether forced cancellation must wait for heap cleanup.
-    bool cancel_requested; // Whether graceful cancellation was requested.
-    bool ready_waiting; // ready_since is running; false while on a core or blocked/sleeping
-    bool privileged; // only kernel idle threads run privileged in Thread mode
-    bool arena_owned; // Whether this process owns an arena allocation.
-    uint8_t *arena; // Aligned process arena base.
-    void *arena_allocation; // Original allocation pointer for arena reclamation.
-    uint8_t *heap_start; // Start of the private process heap.
-    size_t heap_size; // Private heap capacity in bytes.
-    size_t heap_cursor; // Next unallocated offset in the private heap.
-    struct kernel_mutex *mutexes; // Mutex ownership chain for cleanup.
-    const char *name; // Name copied or referenced by this object.
+    void *sp;                                    // saved stack pointer; NULL marks an invalid outgoing stack
+    void *stack_limit;                           // lowest address of its stack; NULL if the slot has no stack
+    size_t stack_size;                           // how many bytes of stack there are above that
+    process_state_t state;                       // Current scheduler state.
+    uint32_t wake_tick;                          // when a sleeping thread becomes ready again
+    const void *waiting_for;                     // the mutex or semaphore a blocked thread is waiting for
+    bool on_core;                                // Whether a core currently owns or is still saving this thread.
+    bool heap_operation;                         // Whether this thread is inside an allocator operation.
+    bool cancel_pending;                         // Whether forced cancellation must wait for heap cleanup.
+    bool cancel_requested;                       // Whether graceful cancellation was requested.
+    bool ready_waiting;                          // ready_since is running; false while on a core or blocked/sleeping
+    bool privileged;                             // only kernel idle threads run privileged in Thread mode
+    bool arena_owned;                            // Whether this process owns an arena allocation.
+    uint8_t *arena;                              // Aligned process arena base.
+    void *arena_allocation;                      // Original allocation pointer for arena reclamation.
+    uint8_t *heap_start;                         // Start of the private process heap.
+    size_t heap_size;                            // Private heap capacity in bytes.
+    size_t heap_cursor;                          // Next unallocated offset in the private heap.
+    struct kernel_mutex *mutexes;                // Mutex ownership chain for cleanup.
+    const char *name;                            // Name copied or referenced by this object.
     char name_storage[KERNEL_PROCESS_NAME_SIZE]; // NUL-terminated copy of the scheduler name.
-    uint32_t id; // unique to this thread
-    int last_core; // the core that chose it most recently, or -1
-    uint32_t run_start; // when that core chose it, in microseconds
-    uint64_t cpu_us; // processor time used in all its earlier turns
-    uint64_t cpu_us_core[KERNEL_CORES]; // Processor time accumulated for each core.
-    uint64_t cpu_wait_us; // time spent ready but not on a core
-    uint64_t created_tick; // uptime_ticks when this thread was created
-    uint32_t ready_since; // arch_micros() when it last became ready and not on a core
-    uint32_t heap_bytes; // memory it holds from kernel_malloc()
-    void *storage; // process-owned state retained across repeated invocations
-    uint32_t process_id; // owner process ID; equal to id for the initial thread
-    uint32_t parent_id; // thread that spawned it; zero for initial threads and idle threads
-    bool process_owner; // Whether this thread is the process initial thread.
-    void *thread_stack_allocation; // Original allocation pointer for a nested thread stack.
+    uint32_t id;                                 // unique to this thread
+    int last_core;                               // the core that chose it most recently, or -1
+    uint32_t run_start;                          // when that core chose it, in microseconds
+    uint64_t cpu_us;                             // processor time used in all its earlier turns
+    uint64_t cpu_us_core[KERNEL_CORES];          // Processor time accumulated for each core.
+    uint64_t cpu_wait_us;                        // time spent ready but not on a core
+    uint64_t created_tick;                       // uptime_ticks when this thread was created
+    uint32_t ready_since;                        // arch_micros() when it last became ready and not on a core
+    uint32_t heap_bytes;                         // memory it holds from kernel_malloc()
+    void *storage;                               // process-owned state retained across repeated invocations
+    uint32_t process_id;                         // owner process ID; equal to id for the initial thread
+    uint32_t parent_id;                          // thread that spawned it; zero for initial threads and idle threads
+    bool process_owner;                          // Whether this thread is the process initial thread.
+    void *thread_stack_allocation;               // Original allocation pointer for a nested thread stack.
 };
 
 /**
@@ -123,7 +123,7 @@ struct thread
  */
 struct kernel_mutex
 {
-    struct thread *owner; // the thread holding it, or NULL when unlocked
+    struct thread *owner;            // the thread holding it, or NULL when unlocked
     struct kernel_mutex *next_owned; // kernel-only ownership chain
 };
 
@@ -140,23 +140,23 @@ struct kernel_semaphore
  */
 struct cpu_info
 {
-    const char *chip; // RP2350
-    const char *core; // Cortex-M33
-    const char *board; // the board the firmware was built for, for example "pico2"
-    const char *serial; // this board's own unique number, as hex digits
+    const char *chip;                        // RP2350
+    const char *core;                        // Cortex-M33
+    const char *board;                       // the board the firmware was built for, for example "pico2"
+    const char *serial;                      // this board's own unique number, as hex digits
     char serial_storage[KERNEL_SERIAL_SIZE]; // Serial storage.
-    const char *architecture; // ARMv8-M Mainline
-    uint32_t clock_hz; // system clock frequency
-    unsigned cores; // processor cores running threads
-    bool fpu; // hardware floating point
-    unsigned mpu_regions; // MPU regions per core
-    uint32_t ram_bytes; // SRAM, including the 8 KiB of scratch RAM
-    uint32_t static_ram_bytes; // fixed RAM from the start of SRAM through __end__, including dmesg
-    uint32_t scratch_ram_bytes; // the separate scratch RAM not used by the heap
-    uint32_t flash_bytes; // flash capacity configured for the board
-    uint32_t firmware_bytes; // size of the image in flash
-    uint32_t reset_reason; // raw watchdog REASON register at boot
-    uint32_t watchdog_scratch[8]; // raw watchdog scratch registers at boot; 4-7 are reserved by the SDK
+    const char *architecture;                // ARMv8-M Mainline
+    uint32_t clock_hz;                       // system clock frequency
+    unsigned cores;                          // processor cores running threads
+    bool fpu;                                // hardware floating point
+    unsigned mpu_regions;                    // MPU regions per core
+    uint32_t ram_bytes;                      // SRAM, including the 8 KiB of scratch RAM
+    uint32_t static_ram_bytes;               // fixed RAM from the start of SRAM through __end__, including dmesg
+    uint32_t scratch_ram_bytes;              // the separate scratch RAM not used by the heap
+    uint32_t flash_bytes;                    // flash capacity configured for the board
+    uint32_t firmware_bytes;                 // size of the image in flash
+    uint32_t reset_reason;                   // raw watchdog REASON register at boot
+    uint32_t watchdog_scratch[8];            // raw watchdog scratch registers at boot; 4-7 are reserved by the SDK
 };
 
 /**
@@ -164,17 +164,17 @@ struct cpu_info
  */
 struct heap_info
 {
-    uint32_t size; // maximum arena capacity, not reserved at boot
-    uint32_t used; // in use: what threads hold from kernel_malloc(), plus thread stacks
-    uint32_t stacks; // how much of `used` is thread stacks
+    uint32_t size;               // maximum arena capacity, not reserved at boot
+    uint32_t used;               // in use: what threads hold from kernel_malloc(), plus thread stacks
+    uint32_t stacks;             // how much of `used` is thread stacks
     uint32_t thread_stack_bytes; // nested thread stacks allocated outside process arenas
-    uint32_t peak; // the highest `used` has ever been
-    uint32_t dmesg_bytes; // fixed RAM reserved for the message ring, not part of `used`
-    uint32_t arena_size; // allocated RAM per process, including guard, stack and heap
-    uint32_t arena_bytes; // arenas currently allocated from the kernel heap
-    uint32_t shared_size; // fixed shared RAM mapped into every process
-    uint32_t kernel_stack_size; // combined kernel/exception stacks for both cores
-    uint32_t kernel_stack_peak; // combined observed high-water marks
+    uint32_t peak;               // the highest `used` has ever been
+    uint32_t dmesg_bytes;        // fixed RAM reserved for the message ring, not part of `used`
+    uint32_t arena_size;         // allocated RAM per process, including guard, stack and heap
+    uint32_t arena_bytes;        // arenas currently allocated from the kernel heap
+    uint32_t shared_size;        // fixed shared RAM mapped into every process
+    uint32_t kernel_stack_size;  // combined kernel/exception stacks for both cores
+    uint32_t kernel_stack_peak;  // combined observed high-water marks
 };
 
 /**
@@ -182,9 +182,9 @@ struct heap_info
  */
 enum severity
 {
-    SEVERITY_NORMAL, // Message severity: normal.
-    SEVERITY_WARNING, // Message severity: warning.
-    SEVERITY_ERROR, // Message severity: error.
+    SEVERITY_NORMAL,   // Message severity: normal.
+    SEVERITY_WARNING,  // Message severity: warning.
+    SEVERITY_ERROR,    // Message severity: error.
     SEVERITY_CRITICAL, // Message severity: critical.
 };
 
@@ -193,10 +193,10 @@ enum severity
  */
 struct message_info
 {
-    uint32_t tick; // when it was written: what kernel_ticks() was then
-    enum severity severity; // Message severity level.
+    uint32_t tick;                               // when it was written: what kernel_ticks() was then
+    enum severity severity;                      // Message severity level.
     char category[KERNEL_MESSAGE_CATEGORY_SIZE]; // Category.
-    char text[KERNEL_MESSAGE_TEXT_SIZE]; // Text.
+    char text[KERNEL_MESSAGE_TEXT_SIZE];         // Text.
 };
 
 /**

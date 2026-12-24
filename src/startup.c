@@ -6,7 +6,7 @@
 #include "kernel.h"
 #include "process.h"
 
-#define STARTUP_MAGIC 0x53545550u // Startup flash format identifier.
+#define STARTUP_MAGIC 0x53545550u                                                                       // Startup flash format identifier.
 #define STARTUP_PADDING (STARTUP_IMAGE_BYTES - 12 - STARTUP_MAX_ENTRIES * sizeof(struct startup_entry)) // Padding to whole flash pages.
 
 #ifdef PICO_ON_DEVICE
@@ -20,21 +20,21 @@
  */
 struct startup_image
 {
-    uint32_t magic; // Format identifier used to recognize persisted data.
-    uint32_t generation; // Monotonic configuration or visibility generation.
+    uint32_t magic;                                    // Format identifier used to recognize persisted data.
+    uint32_t generation;                               // Monotonic configuration or visibility generation.
     struct startup_entry entries[STARTUP_MAX_ENTRIES]; // Stable-indexed startup command entries.
-    uint32_t crc; // CRC32 of the preceding persisted image bytes.
-    uint8_t padding[STARTUP_PADDING]; // Padding to a whole flash page.
+    uint32_t crc;                                      // CRC32 of the preceding persisted image bytes.
+    uint8_t padding[STARTUP_PADDING];                  // Padding to a whole flash page.
 };
 
 _Static_assert(sizeof(struct startup_entry) == STARTUP_COMMAND_SIZE + 2, "startup entries must be packed");
 _Static_assert(sizeof(struct startup_image) == STARTUP_IMAGE_BYTES, "startup image must fill whole flash pages");
 _Static_assert(STARTUP_IMAGE_BYTES % 256 == 0, "startup image must be page aligned");
 
-static struct startup_image config; // Validated configuration cached in RAM.
+static struct startup_image config;  // Validated configuration cached in RAM.
 static struct startup_image pending; // Candidate image written to flash on the next save.
-static bool loaded; // Whether the flash configuration was loaded.
-static bool ran; // Whether startup commands ran this boot.
+static bool loaded;                  // Whether the flash configuration was loaded.
+static bool ran;                     // Whether startup commands ran this boot.
 
 #ifdef PICO_ON_DEVICE
 /**
@@ -191,7 +191,7 @@ static enum startup_status startup_save(void)
  */
 static int startup_split(char *command, char **argv)
 {
-    int argc = 0; // Number of arguments, including the command name.
+    int argc = 0;      // Number of arguments, including the command name.
     char *p = command; // P.
     while (*p)
     {
@@ -311,7 +311,7 @@ enum startup_status startup_add(int argc, char **argv, unsigned *index)
     }
 
     char command[STARTUP_COMMAND_SIZE]; // Persisted command and arguments as a NUL-terminated string.
-    size_t used = 0; // Whether an entry is present or how many bytes are used.
+    size_t used = 0;                    // Whether an entry is present or how many bytes are used.
     for (int i = 0; i < argc; i++)
     {
         if (!argv[i] || !*argv[i])

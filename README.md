@@ -1,4 +1,4 @@
-# multi
+# rp2350_kernel
 
 A small, readable process kernel for the Raspberry Pi Pico 2 (RP2350,
 Arm Cortex-M33). The kernel runs privileged; application processes run
@@ -20,15 +20,16 @@ cmake --build build-pico2
 ```
 
 Hold BOOTSEL while connecting the board, then copy
-`build-pico2/multi.uf2` to the USB drive. Use separate build directories for
+`build-pico2/rp2350_kernel.uf2` to the USB drive. Use separate build directories for
 different configurations.
 
 | Option | Default | Purpose |
 |---|---:|---|
-| `MULTI_ARENA_SIZE` | `8192` | Bytes per process arena; 32-byte multiple, minimum 256 |
-| `MULTI_SHARED_POOL_SIZE` | `4096` | Packed shared-value pool; minimum 256 bytes |
-| `MULTI_CONSOLE_BAUD` | `1000000` | UART baud rate; use `115200` for a slower adapter |
-| `MULTI_CONSOLE_USB` | `ON` | Enable USB CDC alongside UART |
+| `RP2350_KERNEL_ARENA_SIZE` | `8192` | Bytes per process arena; 32-byte multiple, minimum 256 |
+| `RP2350_KERNEL_SHARED_POOL_SIZE` | `4096` | Packed shared-value pool; minimum 256 bytes |
+| `RP2350_KERNEL_CONSOLE_BAUD` | `1000000` | UART baud rate; use `115200` for a slower adapter |
+| `RP2350_KERNEL_CONSOLE_USB` | `ON` | Enable USB CDC alongside UART |
+| `RP2350_KERNEL_CLOCK_MHZ` | `350` | Boot-stage clock variant for the overclock build |
 | `OVERCLOCK` | off | Enable the unsupported 350 MHz configuration |
 
 The 350 MHz build uses a 12 MHz crystal, a 1050 MHz VCO and post-dividers 3

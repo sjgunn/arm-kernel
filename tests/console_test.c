@@ -117,7 +117,7 @@ bool startup_init(void)
 
 void startup_run(void)
 {
-    assert(locked && strstr(output, "multi console"));
+    assert(locked && strstr(output, "rp2350_kernel console"));
     startup_runs++;
 }
 
@@ -290,7 +290,7 @@ int main(void)
     }
 
     assert(startup_inits == 1 && startup_runs == 1 && !locked);
-    assert(strstr(output, "multi console (type help)\n> "));
+    assert(strstr(output, "rp2350_kernel console (type help)\n> "));
 
     stop_console = false;
     clear_editor();

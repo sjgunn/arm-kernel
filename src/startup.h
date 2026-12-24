@@ -7,17 +7,17 @@
 
 #include "console.h"
 
-#define STARTUP_MAX_ENTRIES 16 // Startup configuration result: max entries.
+#define STARTUP_MAX_ENTRIES 16                       // Startup configuration result: max entries.
 #define STARTUP_COMMAND_SIZE (CONSOLE_LINE_SIZE + 1) // Startup configuration result: command size.
-#define STARTUP_IMAGE_BYTES 1536 // Startup configuration result: image bytes.
+#define STARTUP_IMAGE_BYTES 1536                     // Startup configuration result: image bytes.
 
 /**
  * @brief Stable-indexed startup command and enabled flag.
  */
 struct startup_entry
 {
-    uint8_t used; // Whether an entry is present or how many bytes are used.
-    uint8_t enabled; // Whether a startup entry is enabled.
+    uint8_t used;                       // Whether an entry is present or how many bytes are used.
+    uint8_t enabled;                    // Whether a startup entry is enabled.
     char command[STARTUP_COMMAND_SIZE]; // Persisted command and arguments as a NUL-terminated string.
 };
 
@@ -26,12 +26,12 @@ struct startup_entry
  */
 enum startup_status
 {
-    STARTUP_OK, // Startup configuration result: ok.
-    STARTUP_INVALID, // Startup configuration result: invalid.
-    STARTUP_FULL, // Startup configuration result: full.
-    STARTUP_NOT_FOUND, // Startup configuration result: not found.
+    STARTUP_OK,          // Startup configuration result: ok.
+    STARTUP_INVALID,     // Startup configuration result: invalid.
+    STARTUP_FULL,        // Startup configuration result: full.
+    STARTUP_NOT_FOUND,   // Startup configuration result: not found.
     STARTUP_FLASH_ERROR, // Startup configuration result: flash error.
-    STARTUP_DENIED, // Startup configuration result: denied.
+    STARTUP_DENIED,      // Startup configuration result: denied.
 };
 
 /**

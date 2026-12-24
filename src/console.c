@@ -15,22 +15,22 @@
 
 #define IDLE_SLEEP_MS 10 // how long the thread sleeps when no key is waiting
 
-static char line[CONSOLE_LINE_SIZE + 1]; // the command line typed so far
-static size_t length; // how many characters are in it
-static size_t cursor; // Cursor offset in the editable command line.
-static bool line_too_long; // more was typed than fits, so Enter will throw the line away
-static bool after_cr; // the last character received was CR
-static unsigned escape; // Current ANSI escape parser state.
-static unsigned escape_parameter; // Numeric parameter in the current escape sequence.
-static unsigned escape_modifier; // Modifier parameter in the current escape sequence.
-static bool escape_modified; // Whether the escape sequence supplied a modifier.
-static bool prompt_shown; // the prompt is on screen, waiting for a command
+static char line[CONSOLE_LINE_SIZE + 1];                          // the command line typed so far
+static size_t length;                                             // how many characters are in it
+static size_t cursor;                                             // Cursor offset in the editable command line.
+static bool line_too_long;                                        // more was typed than fits, so Enter will throw the line away
+static bool after_cr;                                             // the last character received was CR
+static unsigned escape;                                           // Current ANSI escape parser state.
+static unsigned escape_parameter;                                 // Numeric parameter in the current escape sequence.
+static unsigned escape_modifier;                                  // Modifier parameter in the current escape sequence.
+static bool escape_modified;                                      // Whether the escape sequence supplied a modifier.
+static bool prompt_shown;                                         // the prompt is on screen, waiting for a command
 static char history[CONSOLE_HISTORY_SIZE][CONSOLE_LINE_SIZE + 1]; // Ring of recent command lines.
-static unsigned history_count; // Number of valid history entries.
-static unsigned history_next; // Next history ring slot to overwrite.
-static unsigned history_position; // Distance from draft to the selected history entry.
-static char draft[CONSOLE_LINE_SIZE + 1]; // Unsaved command retained while browsing history.
-static size_t draft_cursor; // Cursor position retained while browsing history.
+static unsigned history_count;                                    // Number of valid history entries.
+static unsigned history_next;                                     // Next history ring slot to overwrite.
+static unsigned history_position;                                 // Distance from draft to the selected history entry.
+static char draft[CONSOLE_LINE_SIZE + 1];                         // Unsaved command retained while browsing history.
+static size_t draft_cursor;                                       // Cursor position retained while browsing history.
 
 /**
  * @brief Return the console mutex stored in reserved shared RAM.
@@ -776,7 +776,7 @@ void console_thread(void *arg)
 
     console_lock();
     startup_init();
-    console_write("multi console (type help)\n");
+    console_write("rp2350_kernel console (type help)\n");
     startup_run();
     show_prompt();
     console_unlock();

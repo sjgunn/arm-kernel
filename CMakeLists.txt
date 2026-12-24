@@ -5,16 +5,16 @@ set(PICO_BOARD pico2 CACHE STRING "Board type")
 
 include(pico_sdk_import.cmake)
 
-project(multi C CXX ASM)
+project(rp2350_kernel C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 
 pico_sdk_init()
 
 if(NOT PICO_RP2350 OR PICO_RISCV)
-    message(FATAL_ERROR "multi supports only the Arm Cortex-M33 cores of the RP2350, not ${PICO_PLATFORM}")
+    message(FATAL_ERROR "rp2350_kernel supports only the Arm Cortex-M33 cores of the RP2350, not ${PICO_PLATFORM}")
 endif()
 
-add_executable(multi
+add_executable(rp2350_kernel
     src/main.c
     src/kernel.c
     src/arch_cortex_m.c
@@ -40,36 +40,36 @@ add_executable(multi
 )
 
 # Process translation units use static main; the firmware main remains global.
-target_compile_options(multi PRIVATE -Wall -Wextra -Wdouble-promotion -Wno-main)
+target_compile_options(rp2350_kernel PRIVATE -Wall -Wextra -Wdouble-promotion -Wno-main)
 
 # Let malloc() return NULL when memory runs out, so that the kernel can
 # report it to the caller. The pico-sdk's default is to halt the whole system.
-target_compile_definitions(multi PRIVATE PICO_MALLOC_PANIC=0)
+target_compile_definitions(rp2350_kernel PRIVATE PICO_MALLOC_PANIC=0)
 # Release builds otherwise write a global lazy formatter pointer from every
 # snprintf/vsnprintf call, which is forbidden in unprivileged processes.
-target_compile_definitions(multi PRIVATE PICO_PRINTF_ALWAYS_INCLUDED=1)
-target_compile_definitions(multi PRIVATE PICO_FLASH_ASSERT_ON_UNSAFE=0)
-target_link_options(multi PRIVATE "LINKER:-T${CMAKE_CURRENT_SOURCE_DIR}/src/runtime.ld")
-pico_add_link_depend(multi "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime.ld")
-set(MULTI_ARENA_SIZE 8192 CACHE STRING "Bytes allocated per process (32-byte multiple, minimum 256)")
-if(NOT MULTI_ARENA_SIZE MATCHES "^[0-9]+$")
-    message(FATAL_ERROR "MULTI_ARENA_SIZE must be a 32-byte multiple, minimum 256")
+target_compile_definitions(rp2350_kernel PRIVATE PICO_PRINTF_ALWAYS_INCLUDED=1)
+target_compile_definitions(rp2350_kernel PRIVATE PICO_FLASH_ASSERT_ON_UNSAFE=0)
+target_link_options(rp2350_kernel PRIVATE "LINKER:-T${CMAKE_CURRENT_SOURCE_DIR}/src/runtime.ld")
+pico_add_link_depend(rp2350_kernel "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime.ld")
+set(RP2350_KERNEL_ARENA_SIZE 8192 CACHE STRING "Bytes allocated per process (32-byte multiple, minimum 256)")
+if(NOT RP2350_KERNEL_ARENA_SIZE MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "RP2350_KERNEL_ARENA_SIZE must be a 32-byte multiple, minimum 256")
 endif()
-math(EXPR MULTI_ARENA_REMAINDER "${MULTI_ARENA_SIZE} % 32")
-if(MULTI_ARENA_SIZE LESS 256 OR NOT MULTI_ARENA_REMAINDER EQUAL 0)
-    message(FATAL_ERROR "MULTI_ARENA_SIZE must be a 32-byte multiple, minimum 256")
+math(EXPR RP2350_KERNEL_ARENA_REMAINDER "${RP2350_KERNEL_ARENA_SIZE} % 32")
+if(RP2350_KERNEL_ARENA_SIZE LESS 256 OR NOT RP2350_KERNEL_ARENA_REMAINDER EQUAL 0)
+    message(FATAL_ERROR "RP2350_KERNEL_ARENA_SIZE must be a 32-byte multiple, minimum 256")
 endif()
-target_compile_definitions(multi PRIVATE KERNEL_ARENA_SIZE=${MULTI_ARENA_SIZE})
-set(MULTI_SHARED_POOL_SIZE 4096 CACHE STRING "Bytes reserved for the packed shared-value pool (minimum 256)")
-if(NOT MULTI_SHARED_POOL_SIZE MATCHES "^[0-9]+$" OR MULTI_SHARED_POOL_SIZE LESS 256)
-    message(FATAL_ERROR "MULTI_SHARED_POOL_SIZE must be at least 256 bytes")
+target_compile_definitions(rp2350_kernel PRIVATE KERNEL_ARENA_SIZE=${RP2350_KERNEL_ARENA_SIZE})
+set(RP2350_KERNEL_SHARED_POOL_SIZE 4096 CACHE STRING "Bytes reserved for the packed shared-value pool (minimum 256)")
+if(NOT RP2350_KERNEL_SHARED_POOL_SIZE MATCHES "^[0-9]+$" OR RP2350_KERNEL_SHARED_POOL_SIZE LESS 256)
+    message(FATAL_ERROR "RP2350_KERNEL_SHARED_POOL_SIZE must be at least 256 bytes")
 endif()
-target_compile_definitions(multi PRIVATE SHARED_POOL_SIZE=${MULTI_SHARED_POOL_SIZE})
+target_compile_definitions(rp2350_kernel PRIVATE SHARED_POOL_SIZE=${RP2350_KERNEL_SHARED_POOL_SIZE})
 
 # Overclocks are unsupported; the USB PLL is unchanged (48 MHz).
-set(MULTI_RP2350_CLOCK_MHZ 350 CACHE STRING "RP2350 system clock: 150, 250 or 350 MHz (above 150 unsupported)")
+set(RP2350_KERNEL_CLOCK_MHZ 350 CACHE STRING "RP2350 system clock: 150, 250 or 350 MHz (above 150 unsupported)")
 if(OVERCLOCK)
-    target_compile_definitions(multi PRIVATE
+    target_compile_definitions(rp2350_kernel PRIVATE
         SYS_CLK_HZ=350000000
         PLL_SYS_REFDIV=1
         PLL_SYS_VCO_FREQ_HZ=1050000000
@@ -81,13 +81,13 @@ if(OVERCLOCK)
     )
 
     set(RP2350_FLASH_DIV 7)
-    set(RP2350_BOOT_STAGE2 bs2_rp2350_${MULTI_RP2350_CLOCK_MHZ})
+    set(RP2350_BOOT_STAGE2 bs2_rp2350_${RP2350_KERNEL_CLOCK_MHZ})
     pico_clone_default_boot_stage2(${RP2350_BOOT_STAGE2})
     target_compile_definitions(${RP2350_BOOT_STAGE2} PRIVATE PICO_FLASH_SPI_CLKDIV=${RP2350_FLASH_DIV})
-    pico_set_boot_stage2(multi ${RP2350_BOOT_STAGE2})
+    pico_set_boot_stage2(rp2350_kernel ${RP2350_BOOT_STAGE2})
 endif()
 
-target_link_libraries(multi
+target_link_libraries(rp2350_kernel
     pico_stdlib
     pico_multicore
     pico_unique_id
@@ -102,16 +102,16 @@ target_link_libraries(multi
 )
 
 # UART and optional USB stdio serve the console and boot diagnostics.
-set(MULTI_CONSOLE_BAUD 1000000 CACHE STRING "UART stdio baud rate")
-target_compile_definitions(multi PRIVATE PICO_DEFAULT_UART_BAUD_RATE=${MULTI_CONSOLE_BAUD})
-option(MULTI_CONSOLE_USB "Also enable USB stdio" ON)
-pico_enable_stdio_usb(multi ${MULTI_CONSOLE_USB})
-pico_enable_stdio_uart(multi 1)
-target_compile_definitions(multi PRIVATE
+set(RP2350_KERNEL_CONSOLE_BAUD 1000000 CACHE STRING "UART stdio baud rate")
+target_compile_definitions(rp2350_kernel PRIVATE PICO_DEFAULT_UART_BAUD_RATE=${RP2350_KERNEL_CONSOLE_BAUD})
+option(RP2350_KERNEL_CONSOLE_USB "Also enable USB stdio" ON)
+pico_enable_stdio_usb(rp2350_kernel ${RP2350_KERNEL_CONSOLE_USB})
+pico_enable_stdio_uart(rp2350_kernel 1)
+target_compile_definitions(rp2350_kernel PRIVATE
     USBD_MANUFACTURER=\"PICO\"
     USBD_PRODUCT=\"RP2350\ Kernel\ Console\"
     USBD_DESC_STR_MAX=32
 )
 
-# Produce multi.uf2 for drag-and-drop flashing
-pico_add_extra_outputs(multi)
+# Produce rp2350_kernel.uf2 for drag-and-drop flashing
+pico_add_extra_outputs(rp2350_kernel)

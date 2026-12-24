@@ -9,8 +9,8 @@
 #define SHARED_POOL_SIZE 4096 // Packed shared dictionary pool size.
 #endif
 
-#define SHARED_KEY_SIZE 25 // Shared key capacity including terminator.
-#define SHARED_VALUE_MAX_SIZE 256 // Maximum shared payload length.
+#define SHARED_KEY_SIZE 25          // Shared key capacity including terminator.
+#define SHARED_VALUE_MAX_SIZE 256   // Maximum shared payload length.
 #define SHARED_VALUE_HEADER_SIZE 43 // Packed shared header size.
 
 /**
@@ -18,24 +18,24 @@
  */
 enum shared_type
 {
-    SHARED_TYPE_BOOL = 1, // Shared value type bool.
-    SHARED_TYPE_I8, // Shared value type i8.
-    SHARED_TYPE_U8, // Shared value type u8.
-    SHARED_TYPE_I16, // Shared value type i16.
-    SHARED_TYPE_U16, // Shared value type u16.
-    SHARED_TYPE_I32, // Shared value type i32.
-    SHARED_TYPE_U32, // Shared value type u32.
-    SHARED_TYPE_I64, // Shared value type i64.
-    SHARED_TYPE_U64, // Shared value type u64.
-    SHARED_TYPE_F32, // Shared value type f32.
-    SHARED_TYPE_F64, // Shared value type f64.
-    SHARED_TYPE_STRING, // Shared value type string.
-    SHARED_TYPE_BYTES, // Shared value type bytes.
+    SHARED_TYPE_BOOL = 1,                  // Shared value type bool.
+    SHARED_TYPE_I8,                        // Shared value type i8.
+    SHARED_TYPE_U8,                        // Shared value type u8.
+    SHARED_TYPE_I16,                       // Shared value type i16.
+    SHARED_TYPE_U16,                       // Shared value type u16.
+    SHARED_TYPE_I32,                       // Shared value type i32.
+    SHARED_TYPE_U32,                       // Shared value type u32.
+    SHARED_TYPE_I64,                       // Shared value type i64.
+    SHARED_TYPE_U64,                       // Shared value type u64.
+    SHARED_TYPE_F32,                       // Shared value type f32.
+    SHARED_TYPE_F64,                       // Shared value type f64.
+    SHARED_TYPE_STRING,                    // Shared value type string.
+    SHARED_TYPE_BYTES,                     // Shared value type bytes.
     SHARED_TYPE_ARRAY = SHARED_TYPE_BYTES, // Shared value type array.
-    SHARED_TYPE_INT = SHARED_TYPE_I32, // Shared value type int.
-    SHARED_TYPE_UINT = SHARED_TYPE_U32, // Shared value type uint.
-    SHARED_TYPE_FLOAT = SHARED_TYPE_F32, // Shared value type float.
-    SHARED_TYPE_DOUBLE = SHARED_TYPE_F64, // Shared value type double.
+    SHARED_TYPE_INT = SHARED_TYPE_I32,     // Shared value type int.
+    SHARED_TYPE_UINT = SHARED_TYPE_U32,    // Shared value type uint.
+    SHARED_TYPE_FLOAT = SHARED_TYPE_F32,   // Shared value type float.
+    SHARED_TYPE_DOUBLE = SHARED_TYPE_F64,  // Shared value type double.
 };
 
 /**
@@ -43,14 +43,14 @@ enum shared_type
  */
 enum shared_status
 {
-    SHARED_INVALID = 0, // Shared dictionary result: invalid.
-    SHARED_OK = 1, // Shared dictionary result: ok.
-    SHARED_EXISTS, // Shared dictionary result: exists.
-    SHARED_FULL, // Shared dictionary result: full.
-    SHARED_NOT_FOUND, // Shared dictionary result: not found.
-    SHARED_TOO_LARGE, // Shared dictionary result: too large.
+    SHARED_INVALID = 0,   // Shared dictionary result: invalid.
+    SHARED_OK = 1,        // Shared dictionary result: ok.
+    SHARED_EXISTS,        // Shared dictionary result: exists.
+    SHARED_FULL,          // Shared dictionary result: full.
+    SHARED_NOT_FOUND,     // Shared dictionary result: not found.
+    SHARED_TOO_LARGE,     // Shared dictionary result: too large.
     SHARED_TYPE_MISMATCH, // Shared value type mismatch.
-    SHARED_TOO_SMALL, // Shared dictionary result: too small.
+    SHARED_TOO_SMALL,     // Shared dictionary result: too small.
 };
 
 /**
@@ -59,13 +59,13 @@ enum shared_status
 struct __attribute__((packed)) shared_memory_value
 {
     char key[SHARED_KEY_SIZE]; // NUL-terminated shared value key.
-    uint64_t timestamp; // Publication timestamp in microseconds.
-    uint8_t index; // zero-based registration order in the pool
-    uint16_t max_len; // Registered payload capacity in bytes.
-    uint16_t len; // Current payload length in bytes.
-    uint8_t type; // shared_type
-    uint32_t count; // successful publications; zero means unpublished
-    uint8_t value[]; // Inline packed payload bytes.
+    uint64_t timestamp;        // Publication timestamp in microseconds.
+    uint8_t index;             // zero-based registration order in the pool
+    uint16_t max_len;          // Registered payload capacity in bytes.
+    uint16_t len;              // Current payload length in bytes.
+    uint8_t type;              // shared_type
+    uint32_t count;            // successful publications; zero means unpublished
+    uint8_t value[];           // Inline packed payload bytes.
 };
 
 typedef struct shared_memory_value shared_memory_value_t;
@@ -79,9 +79,9 @@ _Static_assert(offsetof(struct shared_memory_value, value) == SHARED_VALUE_HEADE
 struct shared_pool_info
 {
     uint32_t capacity; // Pool capacity in bytes.
-    uint32_t used; // Whether an entry is present or how many bytes are used.
-    uint32_t count; // Successful publications, or number of entries according to context.
-    uint64_t now_us; // Uptime in microseconds when the pool was sampled.
+    uint32_t used;     // Whether an entry is present or how many bytes are used.
+    uint32_t count;    // Successful publications, or number of entries according to context.
+    uint64_t now_us;   // Uptime in microseconds when the pool was sampled.
 };
 
 /**

@@ -6,20 +6,20 @@
 
 #include "kernel.h"
 
-#define PROCESS_INPUT_SIZE 32 // Foreground input ring capacity.
-#define SESSIONS (process_state()->session_list) // Active process session array.
-#define FOREGROUND (process_state()->foreground) // Foreground session pointer.
+#define PROCESS_INPUT_SIZE 32                                          // Foreground input ring capacity.
+#define SESSIONS (process_state()->session_list)                       // Active process session array.
+#define FOREGROUND (process_state()->foreground)                       // Foreground session pointer.
 #define FOREGROUND_GENERATION (process_state()->foreground_generation) // Foreground visibility generation.
-#define ATTACHED (process_state()->attached) // Whether the foreground session was attached.
-#define HELP_MATCH (process_state()->help_match) // Matched help shortcut prefix.
+#define ATTACHED (process_state()->attached)                           // Whether the foreground session was attached.
+#define HELP_MATCH (process_state()->help_match)                       // Matched help shortcut prefix.
 
 /**
  * @brief Output-block nesting state for foreground rendering.
  */
 enum process_output_block
 {
-    PROCESS_OUTPUT_NONE, // Process state: output none.
-    PROCESS_OUTPUT_BLOCK, // Process state: output block.
+    PROCESS_OUTPUT_NONE,   // Process state: output none.
+    PROCESS_OUTPUT_BLOCK,  // Process state: output block.
     PROCESS_OUTPUT_LOCKED, // Process state: output locked.
 };
 
@@ -28,20 +28,20 @@ enum process_output_block
  */
 struct process_session
 {
-    const struct process *process; // Registered process descriptor.
-    struct process_context context; // Invocation context and argument vector.
-    char *argv[CONSOLE_MAX_ARGS]; // Argument vector for the invocation.
-    struct kernel_mutex input_lock; // Mutex guarding foreground input state.
-    uint32_t id; // Unique identifier for this object or scheduler entry.
-    unsigned input_head; // Next queued input byte to consume.
-    unsigned input_tail; // Next queued input byte to write.
-    char arguments[CONSOLE_LINE_SIZE + 1]; // Session-owned command argument storage.
+    const struct process *process;           // Registered process descriptor.
+    struct process_context context;          // Invocation context and argument vector.
+    char *argv[CONSOLE_MAX_ARGS];            // Argument vector for the invocation.
+    struct kernel_mutex input_lock;          // Mutex guarding foreground input state.
+    uint32_t id;                             // Unique identifier for this object or scheduler entry.
+    unsigned input_head;                     // Next queued input byte to consume.
+    unsigned input_tail;                     // Next queued input byte to write.
+    char arguments[CONSOLE_LINE_SIZE + 1];   // Session-owned command argument storage.
     unsigned char input[PROCESS_INPUT_SIZE]; // Foreground input ring.
-    bool active; // Whether the session or shell context is active.
-    bool finished; // Whether the process entry has returned.
-    uint8_t output_block; // Current output block mode.
-    uint8_t output_depth; // Nested output block depth.
-    bool input_overflow; // Whether queued foreground input overflowed.
+    bool active;                             // Whether the session or shell context is active.
+    bool finished;                           // Whether the process entry has returned.
+    uint8_t output_block;                    // Current output block mode.
+    uint8_t output_depth;                    // Nested output block depth.
+    bool input_overflow;                     // Whether queued foreground input overflowed.
 };
 
 // The running processes, the foreground one, and `attached` are guarded by the
@@ -52,15 +52,15 @@ struct process_session
 struct process_registry
 {
     struct process_session session_list[KERNEL_MAX_PROCESSES]; // Process sessions indexed by scheduler capacity.
-    const struct process *const *apps; // Boot-time command descriptors in display order.
-    size_t app_count; // Number of registered command descriptors.
-    struct process_session *foreground; // Session currently owning console input and output.
-    uint32_t foreground_generation; // Incremented whenever foreground ownership changes.
-    bool attached; // Whether foreground ownership came from attach.
-    unsigned help_match; // Matched prefix of the foreground help shortcut.
-    struct process_context shell_context; // Context temporarily installed for a direct shell invocation.
-    uint32_t shell_owner; // Scheduler owner of the active shell context.
-    bool shell_active; // Whether a shell invocation context is installed.
+    const struct process *const *apps;                         // Boot-time command descriptors in display order.
+    size_t app_count;                                          // Number of registered command descriptors.
+    struct process_session *foreground;                        // Session currently owning console input and output.
+    uint32_t foreground_generation;                            // Incremented whenever foreground ownership changes.
+    bool attached;                                             // Whether foreground ownership came from attach.
+    unsigned help_match;                                       // Matched prefix of the foreground help shortcut.
+    struct process_context shell_context;                      // Context temporarily installed for a direct shell invocation.
+    uint32_t shell_owner;                                      // Scheduler owner of the active shell context.
+    bool shell_active;                                         // Whether a shell invocation context is installed.
 };
 
 _Static_assert(sizeof(struct process_registry) + 32 <= KERNEL_SHARED_RESERVED_SIZE, "process state must fit in reserved shared RAM");

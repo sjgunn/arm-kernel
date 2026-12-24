@@ -5,7 +5,7 @@
 
 #include <string.h>
 
-#define BOOT_APP_LINE_WIDTH 128 // Boot app line width.
+#define BOOT_APP_LINE_WIDTH 128                                                             // Boot app line width.
 #define BOOT_APP_TEXT_WIDTH (BOOT_APP_LINE_WIDTH - (sizeof("[4294967.295] console: ") - 1)) // Boot app text width.
 
 static const struct process *const processes[] = {
