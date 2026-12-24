@@ -12,6 +12,22 @@
 #include "arch.h"
 #include "pico.h"
 
+#define IDLE_STACK_SIZE 128 // Dedicated stack size for each idle thread.
+#define MIN_STACK_SIZE 128 // Minimum requested thread stack size.
+#define DMESG_RING_BUFFER_SIZE 32000 // Fixed size of the packed kernel message ring.
+#define FAULT_CFSR_IACCVIOL (1u << 0) // Fault cfsr iaccviol.
+#define FAULT_CFSR_DACCVIOL (1u << 1) // Fault cfsr daccviol.
+#define FAULT_CFSR_MUNSTKERR (1u << 3) // Fault cfsr munstkerr.
+#define FAULT_CFSR_MSTKERR (1u << 4) // Fault cfsr mstkerr.
+#define FAULT_CFSR_MMARVALID (1u << 7) // Fault cfsr mmarvalid.
+#define FAULT_CFSR_STKOF (1u << 20) // Fault cfsr stkof.
+#define FAULT_CFSR_DIVBYZERO (1u << 25) // Fault cfsr divbyzero.
+#define CALL(number, a, b, c) arch_syscall(KERNEL_SYSCALL_##number, (uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c)) // Issue a typed SVC through the architecture layer.
+#define CONSOLE_INVALID (UINTPTR_MAX) // Sentinel for invalid console output.
+#define KERNEL_ALARMS 8 // Maximum simultaneous process-owned hardware alarms.
+#define STACK_FILL 0xa5 // Byte written into unused stack memory.
+#define STACK_GUARD_BYTES 16 // Lowest stack bytes checked for overflow.
+
 _Static_assert(offsetof(struct thread, sp) == ARCH_THREAD_SP_OFFSET, "struct thread layout must match arch.h");
 _Static_assert(offsetof(struct thread, stack_limit) == ARCH_THREAD_STACK_LIMIT_OFFSET, "struct thread layout must match arch.h");
 _Static_assert(offsetof(struct thread, state) == ARCH_THREAD_STATE_OFFSET, "thread state layout must match arch.h");
@@ -21,32 +37,27 @@ _Static_assert(KERNEL_ARENA_SIZE % 32 == 0 && KERNEL_ARENA_SIZE >= 256, "process
 _Static_assert(KERNEL_SHARED_SIZE % 32 == 0 && KERNEL_SHARED_SIZE >= 32, "shared memory must be at least 32 bytes and aligned to 32");
 _Static_assert(SHARED_POOL_SIZE >= SHARED_VALUE_HEADER_SIZE + 1, "shared pool must hold at least one value");
 
-#define IDLE_STACK_SIZE 128
-#define MIN_STACK_SIZE 128 // a smaller request is raised to this
-#define DMESG_RING_BUFFER_SIZE 32000
-#define FAULT_CFSR_IACCVIOL (1u << 0)
-#define FAULT_CFSR_DACCVIOL (1u << 1)
-#define FAULT_CFSR_MUNSTKERR (1u << 3)
-#define FAULT_CFSR_MSTKERR (1u << 4)
-#define FAULT_CFSR_MMARVALID (1u << 7)
-#define FAULT_CFSR_STKOF (1u << 20)
-#define FAULT_CFSR_DIVBYZERO (1u << 25)
-
+/**
+ * @brief Process create args data and state.
+ */
 struct process_create_args
 {
-    const char *name;
-    process_entry_t entry;
-    void *arg;
-    size_t stack_size;
-    size_t heap_size;
+    const char *name; // Name copied or referenced by this object.
+    process_entry_t entry; // Function executed when the process or thread starts.
+    void *arg; // Opaque argument passed to the entry function.
+    size_t stack_size; // Stack size in bytes.
+    size_t heap_size; // Private heap capacity in bytes.
 };
 
+/**
+ * @brief Thread spawn args data and state.
+ */
 struct thread_spawn_args
 {
-    const char *name;
-    thread_entry_t entry;
-    void *arg;
-    size_t stack_size;
+    const char *name; // Name copied or referenced by this object.
+    process_entry_t entry; // Function executed when the process or thread starts.
+    void *arg; // Opaque argument passed to the entry function.
+    size_t stack_size; // Stack size in bytes.
 };
 
 static struct thread *create_process(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size, uint32_t *id, bool service);
@@ -59,52 +70,46 @@ static bool process_readable(const struct thread *t, uintptr_t address, size_t s
 static bool process_string(const struct thread *t, const char *text, size_t limit, bool writable);
 static struct thread *process_owner(const struct thread *t);
 static bool heap_free_block(struct thread *owner, void *memory);
+static struct thread *self(void);
+static unsigned syscall_semaphore_wait(struct kernel_semaphore *s, bool cancelable);
 
-#define CALL(number, a, b, c) arch_syscall(KERNEL_SYSCALL_##number, (uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c))
-#define CONSOLE_INVALID (UINTPTR_MAX)
-
-// The table holds what the kernel knows about each thread. A thread's stack
-// is not here: it is taken from the heap when the thread is created.
-static struct thread threads[KERNEL_MAX_THREADS];
+static struct thread threads[KERNEL_MAX_PROCESSES]; // Scheduler slots for process and nested-thread contexts.
 static uint8_t shared_memory[KERNEL_SHARED_SIZE] __attribute__((aligned(32)));
 static uint8_t shared_pool[SHARED_POOL_SIZE] __attribute__((aligned(4)));
-static size_t shared_pool_used;
-static uint32_t shared_pool_count;
-static uint8_t console_output[8192];
-static size_t console_head, console_tail;
+static size_t shared_pool_used; // Bytes currently used by the packed shared pool.
+static uint32_t shared_pool_count; // Number of registered shared values.
+static uint8_t console_output[8192]; // Kernel queue for unprivileged console output.
+static size_t console_head; // Next queued console byte to drain.
+static size_t console_tail; // Next queued console byte to write.
 
-// A core runs its idle thread only when no thread in the table is ready.
-// Idle threads live outside the table so that they never take a turn in the
-// round-robin. There is one per core, so that both can be idle at once.
-static struct thread idle[KERNEL_CORES];
+/**
+ * @brief Process-owned repeating hardware alarm and waiter semaphore.
+ */
+struct kernel_alarm
+{
+    uint32_t id; // Unique identifier for this object or scheduler entry.
+    uint32_t owner; // Owning thread or process identifier.
+    uint32_t period_ms; // Repeating interval in milliseconds.
+    int32_t hardware_id; // SDK hardware alarm handle.
+    struct kernel_semaphore signal; // Semaphore used to wake waiters.
+};
+
+static struct kernel_alarm alarms[KERNEL_ALARMS]; // Process-owned repeating hardware alarm descriptors.
+static uint32_t last_alarm_id; // Last generated alarm token.
+static struct thread idle[KERNEL_CORES]; // Whether this entry is a kernel idle thread.
 static uint8_t idle_stack[KERNEL_CORES][IDLE_STACK_SIZE] __attribute__((aligned(8)));
-
-// Slot of the table thread that ran most recently. The search for the next
-// one begins just after it, so starting at the last slot makes the very first
-// search begin at slot 0.
-static unsigned last_slot = KERNEL_MAX_THREADS - 1;
-
+static unsigned last_slot = KERNEL_MAX_PROCESSES - 1; // Round-robin cursor shared by both cores.
 static uint32_t ticks; // the kernel's clock: core 0's timer interrupts so far
 static uint64_t uptime_ticks; // does not wrap with ticks; for thread ages
-static uint32_t idle_ticks[KERNEL_CORES]; // each core's timer interrupts that found it idle
-// static uint32_t switch_count[KERNEL_CORES]; // each core's context switches
-
 static uint32_t last_id; // the id given to the most recently created thread
-
-// The message buffer is a ring. Messages are packed into it end to end, each
-// taking only the room it needs, and it is used round and round: the byte at
-// a position is kept at index (position % DMESG_RING_BUFFER_SIZE). A position
-// counts bytes from the first message ever written, and only ever goes up.
-// When there is no room for a new message, dmesg_start moves up past the
-// oldest ones, and the new message overwrites them.
-static uint8_t dmesg_ring_buffer[DMESG_RING_BUFFER_SIZE] = {0};
+static uint8_t dmesg_ring_buffer[DMESG_RING_BUFFER_SIZE] = {0}; // Packed circular kernel message buffer.
 static uint64_t dmesg_start; // position of the oldest message still in the buffer
 static uint64_t dmesg_end; // position the next message will be written at
+static bool started = false; // Whether the scheduler has started.
 
-static bool started = false;
-
-// What each message in the buffer begins with. The characters of its
-// category follow, then those of its text; neither has an end-of-string.
+/**
+ * @brief Packed kernel message ring header.
+ */
 struct message_header
 {
     uint16_t size; // bytes the whole message takes, this header included
@@ -113,40 +118,36 @@ struct message_header
     uint32_t tick; // when it was written
 };
 
-_Static_assert(DMESG_RING_BUFFER_SIZE >= sizeof(struct message_header) + KERNEL_MESSAGE_CATEGORY_SIZE + KERNEL_MESSAGE_TEXT_SIZE,
-               "the message buffer must have room for the longest message");
+_Static_assert(DMESG_RING_BUFFER_SIZE >= sizeof(struct message_header) + KERNEL_MESSAGE_CATEGORY_SIZE + KERNEL_MESSAGE_TEXT_SIZE, "the message buffer must have room for the longest message");
 
-// A new stack is filled with this byte. Whatever part of it still holds the
-// fill later on has never been used, which is how stack use is measured.
-#define STACK_FILL 0xa5
-
-// The lowest bytes of a stack are its guard. A thread that has written to
-// them has reached the end of its stack, or gone past it.
-#define STACK_GUARD_BYTES 16
-
+/**
+ * @brief Kernel-owned private heap allocation descriptor.
+ */
 struct heap_block
 {
-    struct thread *owner;
-    uint32_t owner_id;
-    uintptr_t start;
-    size_t size;
-    size_t requested;
-    bool allocated;
+    struct thread *owner; // Owning thread or process identifier.
+    uint32_t owner_id; // Saved owner ID to detect slot reuse.
+    uintptr_t start; // Start address or timestamp, according to the containing object.
+    size_t size; // Size in bytes.
+    size_t requested; // Number of bytes requested by the caller.
+    bool allocated; // Whether this block is currently allocated.
 };
 
 static struct kernel_mutex heap_mutex; // one thread at a time in malloc() and free()
-static struct heap_block heap_blocks[KERNEL_MAX_HEAP_BLOCKS];
-static uint32_t heap_used;
-static uint32_t heap_peak;
+static struct heap_block heap_blocks[KERNEL_MAX_HEAP_BLOCKS]; // Kernel-owned heap block descriptors.
+static uint32_t heap_used; // Currently charged heap and stack bytes.
+static uint32_t heap_peak; // Peak charged heap and stack bytes.
 static uint32_t heap_stack_bytes; // how much of heap_used is thread stacks
-static uint32_t thread_stack_bytes;
-static uint32_t arena_bytes;
-static uint32_t kernel_stack_peak[KERNEL_CORES];
-// The thread each core is running. NULL until that core's first switch.
+static uint32_t thread_stack_bytes; // Nested-thread stacks outside process arenas.
+static uint32_t arena_bytes; // Total allocated process arena bytes.
+static uint32_t kernel_stack_peak[KERNEL_CORES]; // Observed kernel stack high-water marks per core.
 struct thread *kernel_current[KERNEL_CORES];
 
-// A software fallback for stack guard corruption; MPU/PSPLIM catch most
-// overflows immediately and prevent access outside the process's arena.
+/**
+ * @brief Stack overflowed.
+ * @param t Thread to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool stack_overflowed(const struct thread *t)
 {
     const uint8_t *guard = t->stack_limit;
@@ -173,9 +174,15 @@ static bool stack_overflowed(const struct thread *t)
     return arch_sp_is_below(t->sp, t->stack_limit);
 }
 
+/**
+ * @brief Sample kernel stack.
+ * @param core Core number.
+ * @returns None.
+ */
 static void sample_kernel_stack(unsigned core)
 {
-    uint32_t size, used;
+    uint32_t size; // Size.
+    uint32_t used; // Used.
     arch_kernel_stack_info(core, &size, &used);
     if (used > kernel_stack_peak[core])
     {
@@ -183,11 +190,15 @@ static void sample_kernel_stack(unsigned core)
     }
 }
 
-// Make every thread that is blocked waiting for `object` ready again, and say
-// whether there were any. The caller holds the kernel lock.
+/**
+ * @brief Ready.
+ * @param t Thread to operate on.
+ * @param now Current microsecond timestamp.
+ * @returns None.
+ */
 static void ready(struct thread *t, uint32_t now)
 {
-    t->state = THREAD_READY;
+    t->state = PROCESS_READY;
     if (!t->ready_waiting)
     {
         t->ready_waiting = true;
@@ -195,6 +206,12 @@ static void ready(struct thread *t, uint32_t now)
     }
 }
 
+/**
+ * @brief Stop ready wait.
+ * @param t Thread to operate on.
+ * @param now Current microsecond timestamp.
+ * @returns None.
+ */
 static void stop_ready_wait(struct thread *t, uint32_t now)
 {
     if (t->ready_waiting)
@@ -204,14 +221,19 @@ static void stop_ready_wait(struct thread *t, uint32_t now)
     }
 }
 
+/**
+ * @brief Wake waiters.
+ * @param object Synchronization object whose waiters should wake.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool wake_waiters(const void *object)
 {
     bool woke = false;
     uint32_t now = 0;
-    for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
+    for (unsigned slot = 0; slot < KERNEL_MAX_PROCESSES; slot++)
     {
         struct thread *t = &threads[slot];
-        if (t->state == THREAD_BLOCKED && t->waiting_for == object)
+        if (t->state == PROCESS_BLOCKED && t->waiting_for == object)
         {
             if (!woke)
             {
@@ -226,6 +248,12 @@ static bool wake_waiters(const void *object)
     return woke;
 }
 
+/**
+ * @brief Track mutex.
+ * @param t Thread to operate on.
+ * @param m Mutex to operate on.
+ * @returns None.
+ */
 static void track_mutex(struct thread *t, struct kernel_mutex *m)
 {
     if (t)
@@ -235,6 +263,12 @@ static void track_mutex(struct thread *t, struct kernel_mutex *m)
     }
 }
 
+/**
+ * @brief Untrack mutex.
+ * @param t Thread to operate on.
+ * @param m Mutex to operate on.
+ * @returns None.
+ */
 static void untrack_mutex(struct thread *t, struct kernel_mutex *m)
 {
     if (!t)
@@ -256,9 +290,30 @@ static void untrack_mutex(struct thread *t, struct kernel_mutex *m)
     m->next_owned = NULL;
 }
 
+/**
+ * @brief Release process mutexes.
+ * @param t Thread to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool release_process_mutexes(struct thread *t)
 {
     bool woke = false;
+    if (t && t->process_owner)
+    {
+        for (unsigned i = 0; i < KERNEL_ALARMS; i++)
+        {
+            struct kernel_alarm *alarm = &alarms[i];
+            if (alarm->owner == t->process_id)
+            {
+                arch_alarm_cancel(alarm->hardware_id);
+                alarm->id = 0;
+                alarm->owner = 0;
+                alarm->signal.count = 0;
+                woke |= wake_waiters(&alarm->signal);
+            }
+        }
+    }
+
     while (t && t->mutexes)
     {
         struct kernel_mutex *m = t->mutexes;
@@ -274,14 +329,135 @@ static bool release_process_mutexes(struct thread *t)
     return woke;
 }
 
-// The calling thread. Only meaningful while holding the kernel lock:
-// otherwise the thread could be switched out, and resume on the other core,
-// between finding its core and using the answer.
+/**
+ * @brief Find alarm.
+ * @param id Object or scheduler identifier.
+ * @returns Result of the operation.
+ */
+static struct kernel_alarm *find_alarm(uint32_t id)
+{
+    for (unsigned i = 0; i < KERNEL_ALARMS; i++)
+    {
+        if (alarms[i].id == id && id)
+        {
+            return &alarms[i];
+        }
+    }
+
+    return NULL;
+}
+
+/**
+ * @brief Implement alarm create in privileged kernel context.
+ * @param period_ms Repeating period in milliseconds.
+ * @returns Result of the operation.
+ */
+static uint32_t kernel_alarm_create_impl(uint32_t period_ms)
+{
+    struct thread *caller = self();
+    if (!caller || !caller->process_id || !period_ms || period_ms > 60000)
+    {
+        return 0;
+    }
+
+    uint32_t lock = arch_lock();
+    for (unsigned i = 0; i < KERNEL_ALARMS; i++)
+    {
+        struct kernel_alarm *alarm = &alarms[i];
+        if (alarm->id)
+        {
+            continue;
+        }
+
+        uint32_t id = ++last_alarm_id;
+        if (!id)
+        {
+            id = ++last_alarm_id;
+        }
+
+        int32_t hardware = arch_alarm_schedule(period_ms, id);
+        if (hardware >= 0)
+        {
+            alarm->id = id;
+            alarm->owner = caller->process_id;
+            alarm->period_ms = period_ms;
+            alarm->hardware_id = hardware;
+            alarm->signal.count = 0;
+            arch_unlock(lock);
+            return id;
+        }
+
+        break;
+    }
+
+    arch_unlock(lock);
+    return 0;
+}
+
+/**
+ * @brief Implement alarm cancel in privileged kernel context.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+static bool kernel_alarm_cancel_impl(uint32_t id)
+{
+    uint32_t lock = arch_lock();
+    struct thread *caller = self();
+    struct kernel_alarm *alarm = find_alarm(id);
+    if (!caller || !alarm || alarm->owner != caller->process_id)
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    arch_alarm_cancel(alarm->hardware_id);
+    alarm->id = 0;
+    alarm->owner = 0;
+    alarm->signal.count = 0;
+    bool woke = wake_waiters(&alarm->signal);
+    arch_unlock(lock);
+    if (woke)
+    {
+        arch_wake_cores();
+    }
+
+    return true;
+}
+
+/**
+ * @brief Implement alarm wait in privileged kernel context.
+ * @param id Object or scheduler identifier.
+ * @returns Result of the operation.
+ */
+static unsigned kernel_alarm_wait_impl(uint32_t id)
+{
+    uint32_t lock = arch_lock();
+    struct thread *caller = self();
+    struct kernel_alarm *alarm = find_alarm(id);
+    if (!caller || !alarm || alarm->owner != caller->process_id || caller->cancel_requested)
+    {
+        arch_unlock(lock);
+        return 2;
+    }
+
+    arch_unlock(lock);
+    return syscall_semaphore_wait(&alarm->signal, true);
+}
+
+/**
+ * @brief Self.
+ * @returns Result of the operation.
+ */
 static struct thread *self(void)
 {
     return kernel_current[arch_core()];
 }
 
+/**
+ * @brief Perform owner for process management.
+ * @param t Thread to operate on.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
 static struct thread *process_owner(const struct thread *t)
 {
     if (!t || !t->process_id)
@@ -294,10 +470,10 @@ static struct thread *process_owner(const struct thread *t)
         return (struct thread *)t;
     }
 
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
         struct thread *owner = &threads[i];
-        if (owner->process_owner && owner->process_id == t->process_id && owner->state != THREAD_UNUSED)
+        if (owner->process_owner && owner->process_id == t->process_id && owner->state != PROCESS_UNUSED)
         {
             return owner;
         }
@@ -306,11 +482,26 @@ static struct thread *process_owner(const struct thread *t)
     return NULL;
 }
 
+/**
+ * @brief Range contains.
+ * @param start Start supplied by the caller.
+ * @param size Size in bytes.
+ * @param address Fault address when available.
+ * @param length Length supplied by the caller.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool range_contains(uintptr_t start, size_t size, uintptr_t address, size_t length)
 {
     return start && address >= start && address - start <= size && length <= size - (address - start);
 }
 
+/**
+ * @brief Perform writable for process management.
+ * @param t Thread to operate on.
+ * @param address Fault address when available.
+ * @param size Size in bytes.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool process_writable(const struct thread *t, uintptr_t address, size_t size)
 {
     if (t == NULL || t->privileged)
@@ -332,11 +523,26 @@ static bool process_writable(const struct thread *t, uintptr_t address, size_t s
            range_contains((uintptr_t)t->heap_start, t->heap_size, address, size);
 }
 
+/**
+ * @brief Perform readable for process management.
+ * @param t Thread to operate on.
+ * @param address Fault address when available.
+ * @param size Size in bytes.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool process_readable(const struct thread *t, uintptr_t address, size_t size)
 {
     return process_writable(t, address, size) || arch_flash_contains(address, size);
 }
 
+/**
+ * @brief Perform string for process management.
+ * @param t Thread to operate on.
+ * @param text NUL-terminated text.
+ * @param limit Limit supplied by the caller.
+ * @param writable Writable supplied by the caller.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool process_string(const struct thread *t, const char *text, size_t limit, bool writable)
 {
     if (text == NULL)
@@ -360,6 +566,12 @@ static bool process_string(const struct thread *t, const char *text, size_t limi
     return true;
 }
 
+/**
+ * @brief Copy process name.
+ * @param out Destination populated on success.
+ * @param name Command or execution-context name.
+ * @returns None.
+ */
 static void copy_process_name(char *out, const char *name)
 {
     size_t n = 0;
@@ -372,6 +584,10 @@ static void copy_process_name(char *out, const char *name)
     out[n] = '\0';
 }
 
+/**
+ * @brief Heap operation end.
+ * @returns None.
+ */
 static void heap_operation_end(void)
 {
     uint32_t lock = arch_lock();
@@ -390,6 +606,16 @@ static void heap_operation_end(void)
     }
 }
 
+/**
+ * @brief Init thread.
+ * @param t Thread to operate on.
+ * @param name Command or execution-context name.
+ * @param stack Stack base address.
+ * @param stack_size Stack size in bytes.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @returns None.
+ */
 static void init_thread(struct thread *t, const char *name, uint8_t *stack, size_t stack_size, process_entry_t entry, void *arg)
 {
     copy_process_name(t->name_storage, name);
@@ -430,6 +656,11 @@ static void init_thread(struct thread *t, const char *name, uint8_t *stack, size
     ready(t, arch_micros());
 }
 
+/**
+ * @brief Idle thread.
+ * @param arg Opaque entry argument.
+ * @returns None.
+ */
 static void idle_thread(void *arg)
 {
     (void)arg;
@@ -442,17 +673,22 @@ static void idle_thread(void *arg)
     }
 }
 
+/**
+ * @brief Terminate children.
+ * @param process_id Process id supplied by the caller.
+ * @returns None.
+ */
 static void terminate_children(uint32_t process_id)
 {
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
         struct thread *t = &threads[i];
-        if (t->process_owner || t->process_id != process_id || t->state == THREAD_UNUSED)
+        if (t->process_owner || t->process_id != process_id || t->state == PROCESS_UNUSED)
         {
             continue;
         }
 
-        t->state = t->on_core ? THREAD_EXITING : THREAD_UNUSED;
+        t->state = t->on_core ? PROCESS_EXITING : PROCESS_UNUSED;
         t->ready_waiting = false;
         if (!t->on_core)
         {
@@ -461,18 +697,23 @@ static void terminate_children(uint32_t process_id)
     }
 }
 
+/**
+ * @brief Cancel children.
+ * @param process_id Process id supplied by the caller.
+ * @returns None.
+ */
 static void cancel_children(uint32_t process_id)
 {
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
         struct thread *t = &threads[i];
-        if (t->process_owner || t->process_id != process_id || t->state == THREAD_UNUSED)
+        if (t->process_owner || t->process_id != process_id || t->state == PROCESS_UNUSED)
         {
             continue;
         }
 
         t->cancel_requested = true;
-        if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED)
+        if (t->state == PROCESS_SLEEPING || t->state == PROCESS_BLOCKED)
         {
             t->waiting_for = NULL;
             ready(t, arch_micros());
@@ -480,6 +721,10 @@ static void cancel_children(uint32_t process_id)
     }
 }
 
+/**
+ * @brief Implement exit in privileged kernel context.
+ * @returns None.
+ */
 static void process_exit_impl(void)
 {
     // From here on no scheduler chooses this thread again. Its slot and
@@ -493,7 +738,7 @@ static void process_exit_impl(void)
         terminate_children(t->process_id);
     }
 
-    t->state = THREAD_UNUSED;
+    t->state = PROCESS_UNUSED;
     t->ready_waiting = false;
     bool woke = release_process_mutexes(t);
     arch_unlock(lock);
@@ -505,21 +750,11 @@ static void process_exit_impl(void)
     arch_pend_switch();
 }
 
-void process_exit(void)
-{
-    if (!arch_privileged())
-    {
-        CALL(EXIT, 0, 0, 0);
-    }
-
-    else
-    {
-        process_exit_impl();
-    }
-
-    panic("process_exit: a process ran again after ending");
-}
-
+/**
+ * @brief Implement kill in privileged kernel context.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool process_kill_impl(uint32_t id)
 {
     if (!id)
@@ -528,10 +763,10 @@ static bool process_kill_impl(uint32_t id)
     }
 
     uint32_t lock = arch_lock();
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
         struct thread *t = &threads[i];
-        if (t->id != id || t->state == THREAD_UNUSED || t->state == THREAD_EXITING)
+        if (t->id != id || t->state == PROCESS_UNUSED || t->state == PROCESS_EXITING)
         {
             continue;
         }
@@ -561,7 +796,7 @@ static bool process_kill_impl(uint32_t id)
             return true;
         }
 
-        t->state = t->on_core ? THREAD_EXITING : THREAD_UNUSED;
+        t->state = t->on_core ? PROCESS_EXITING : PROCESS_UNUSED;
         t->ready_waiting = false;
         if (!t->on_core)
         {
@@ -577,11 +812,11 @@ static bool process_kill_impl(uint32_t id)
     return false;
 }
 
-bool process_kill(uint32_t id)
-{
-    return arch_privileged() ? process_kill_impl(id) : CALL(KILL, id, 0, 0);
-}
-
+/**
+ * @brief Implement cancel in privileged kernel context.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool process_cancel_impl(uint32_t id)
 {
     if (!id)
@@ -590,10 +825,10 @@ static bool process_cancel_impl(uint32_t id)
     }
 
     uint32_t lock = arch_lock();
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
         struct thread *t = &threads[i];
-        if (t->id != id || t->state == THREAD_UNUSED || t->state == THREAD_EXITING)
+        if (t->id != id || t->state == PROCESS_UNUSED || t->state == PROCESS_EXITING)
         {
             continue;
         }
@@ -626,7 +861,7 @@ static bool process_cancel_impl(uint32_t id)
             cancel_children(t->process_id);
         }
 
-        if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED)
+        if (t->state == PROCESS_SLEEPING || t->state == PROCESS_BLOCKED)
         {
             t->waiting_for = NULL;
             ready(t, arch_micros());
@@ -641,11 +876,10 @@ static bool process_cancel_impl(uint32_t id)
     return false;
 }
 
-bool process_cancel(uint32_t id)
-{
-    return arch_privileged() ? process_cancel_impl(id) : CALL(CANCEL, id, 0, 0);
-}
-
+/**
+ * @brief Implement cancelled in privileged kernel context.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool process_cancelled_impl(void)
 {
     uint32_t lock = arch_lock();
@@ -661,16 +895,11 @@ static bool process_cancelled_impl(void)
     return cancelled;
 }
 
-bool process_cancelled(void)
-{
-    return arch_privileged() ? process_cancelled_impl() : CALL(CANCELLED, 0, 0, 0);
-}
-
-bool thread_cancelled(void)
-{
-    return process_cancelled();
-}
-
+/**
+ * @brief Implement cancel requested in privileged kernel context.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool process_cancel_requested_impl(uint32_t id)
 {
     if (!id)
@@ -679,9 +908,9 @@ static bool process_cancel_requested_impl(uint32_t id)
     }
 
     uint32_t lock = arch_lock();
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
-        if (threads[i].id == id && threads[i].state != THREAD_UNUSED)
+        if (threads[i].id == id && threads[i].state != PROCESS_UNUSED)
         {
             bool requested = threads[i].cancel_requested;
             arch_unlock(lock);
@@ -693,11 +922,11 @@ static bool process_cancel_requested_impl(uint32_t id)
     return false;
 }
 
-bool process_cancel_requested(uint32_t id)
-{
-    return arch_privileged() ? process_cancel_requested_impl(id) : CALL(CANCEL_REQUESTED, id, 0, 0);
-}
-
+/**
+ * @brief Implement exists in privileged kernel context.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool process_exists_impl(uint32_t id)
 {
     if (!id)
@@ -706,9 +935,9 @@ static bool process_exists_impl(uint32_t id)
     }
 
     uint32_t lock = arch_lock();
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
-        if (threads[i].id == id && threads[i].state != THREAD_UNUSED)
+        if (threads[i].id == id && threads[i].state != PROCESS_UNUSED)
         {
             arch_unlock(lock);
             return true;
@@ -728,11 +957,10 @@ static bool process_exists_impl(uint32_t id)
     return false;
 }
 
-bool process_exists(uint32_t id)
-{
-    return arch_privileged() ? process_exists_impl(id) : CALL(EXISTS, id, 0, 0);
-}
-
+/**
+ * @brief Implement current id in privileged kernel context.
+ * @returns Result of the operation.
+ */
 static uint32_t process_current_id_impl(void)
 {
     uint32_t lock = arch_lock();
@@ -742,25 +970,11 @@ static uint32_t process_current_id_impl(void)
     return id;
 }
 
-uint32_t process_current_id(void)
-{
-    return arch_privileged() ? process_current_id_impl() : CALL(CURRENT_ID, 0, 0, 0);
-}
-
-uint32_t thread_current_id(void)
-{
-    if (!arch_privileged())
-    {
-        return CALL(THREAD_CURRENT_ID, 0, 0, 0);
-    }
-
-    uint32_t lock = arch_lock();
-    struct thread *t = self();
-    uint32_t id = t && t->process_id ? t->id : 0;
-    arch_unlock(lock);
-    return id;
-}
-
+/**
+ * @brief Implement is idle in privileged kernel context.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool kernel_is_idle_impl(uint32_t id)
 {
     if (!id)
@@ -782,62 +996,11 @@ static bool kernel_is_idle_impl(uint32_t id)
     return false;
 }
 
-bool kernel_is_idle(uint32_t id)
-{
-    return arch_privileged() ? kernel_is_idle_impl(id) : CALL(IS_IDLE, id, 0, 0);
-}
-
-bool kernel_process_service(uint32_t id)
-{
-    if (!arch_privileged())
-    {
-        return CALL(SERVICE, id, 0, 0);
-    }
-
-    uint32_t lock = arch_lock();
-    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
-    {
-        if (threads[i].id == id && threads[i].privileged && threads[i].arena_owned)
-        {
-            arch_unlock(lock);
-            return true;
-        }
-    }
-
-    arch_unlock(lock);
-    return false;
-}
-
-void kernel_start(void)
-{
-    static const char *const idle_name[KERNEL_CORES] = {"idle0", "idle1"};
-    for (unsigned core = 0; core < KERNEL_CORES; core++)
-    {
-        memset(idle_stack[core], STACK_FILL, IDLE_STACK_SIZE);
-        init_thread(&idle[core], idle_name[core], idle_stack[core], IDLE_STACK_SIZE, idle_thread, NULL);
-        idle[core].privileged = true;
-        idle[core].ready_waiting = false;
-    }
-
-    kernel_message_text("kernel", SEVERITY_NORMAL, "Startup complete");
-
-    started = true;
-    arch_start();
-}
-
-void thread_yield(void)
-{
-    if (arch_privileged())
-    {
-        arch_pend_switch();
-    }
-
-    else
-    {
-        CALL(YIELD, 0, 0, 0);
-    }
-}
-
+/**
+ * @brief Thread sleep impl.
+ * @param ms Ms supplied by the caller.
+ * @returns None.
+ */
 static void thread_sleep_impl(uint32_t ms)
 {
     uint32_t lock = arch_lock();
@@ -848,26 +1011,18 @@ static void thread_sleep_impl(uint32_t ms)
     }
 
     self()->wake_tick = ticks + ms / KERNEL_TICK_MS;
-    self()->state = THREAD_SLEEPING;
+    self()->state = PROCESS_SLEEPING;
     arch_unlock(lock);
 
     // Not ready any more, so this returns only after kernel_tick() wakes us
     arch_pend_switch();
 }
 
-void thread_sleep(uint32_t ms)
-{
-    if (arch_privileged())
-    {
-        thread_sleep_impl(ms);
-    }
-
-    else
-    {
-        CALL(SLEEP, ms, 0, 0);
-    }
-}
-
+/**
+ * @brief Implement mutex lock in privileged kernel context.
+ * @param m Mutex to operate on.
+ * @returns None.
+ */
 static void kernel_mutex_lock_impl(struct kernel_mutex *m)
 {
     for (;;)
@@ -896,12 +1051,18 @@ static void kernel_mutex_lock_impl(struct kernel_mutex *m)
         // Another thread holds it. Stop being ready until it is unlocked,
         // then go round again, because a different thread may get there first.
         self()->waiting_for = m;
-        self()->state = THREAD_BLOCKED;
+        self()->state = PROCESS_BLOCKED;
         arch_unlock(lock);
         arch_pend_switch();
     }
 }
 
+/**
+ * @brief Syscall mutex lock.
+ * @param m Mutex to operate on.
+ * @param cancelable Whether cancellation may interrupt the wait.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool syscall_mutex_lock(struct kernel_mutex *m, bool cancelable)
 {
     if (m == NULL)
@@ -937,12 +1098,17 @@ static bool syscall_mutex_lock(struct kernel_mutex *m, bool cancelable)
     }
 
     t->waiting_for = m;
-    t->state = THREAD_BLOCKED;
+    t->state = PROCESS_BLOCKED;
     arch_unlock(lock);
     arch_pend_switch();
     return false;
 }
 
+/**
+ * @brief Implement mutex try lock in privileged kernel context.
+ * @param m Mutex to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool kernel_mutex_try_lock_impl(struct kernel_mutex *m)
 {
     if (!m)
@@ -969,28 +1135,11 @@ static bool kernel_mutex_try_lock_impl(struct kernel_mutex *m)
     return true;
 }
 
-bool kernel_mutex_try_lock(struct kernel_mutex *m)
-{
-    return arch_privileged() ? kernel_mutex_try_lock_impl(m) : CALL(MUTEX_TRY_LOCK, m, 0, 0);
-}
-
-void kernel_mutex_lock(struct kernel_mutex *m)
-{
-    if (arch_privileged())
-    {
-        kernel_mutex_lock_impl(m);
-    }
-
-    else
-    {
-        uintptr_t result;
-        do
-        {
-            result = CALL(MUTEX_LOCK, m, 0, 0);
-        } while (result == 0);
-    }
-}
-
+/**
+ * @brief Implement mutex lock cancelable in privileged kernel context.
+ * @param m Mutex to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool kernel_mutex_lock_cancelable_impl(struct kernel_mutex *m)
 {
     for (;;)
@@ -1019,29 +1168,17 @@ static bool kernel_mutex_lock_cancelable_impl(struct kernel_mutex *m)
         }
 
         t->waiting_for = m;
-        t->state = THREAD_BLOCKED;
+        t->state = PROCESS_BLOCKED;
         arch_unlock(lock);
         arch_pend_switch();
     }
 }
 
-bool kernel_mutex_lock_cancelable(struct kernel_mutex *m)
-{
-    if (arch_privileged())
-    {
-        return kernel_mutex_lock_cancelable_impl(m);
-    }
-
-    for (;;)
-    {
-        uintptr_t result = CALL(MUTEX_LOCK_CANCELABLE, m, 0, 0);
-        if (result)
-        {
-            return result == 1;
-        }
-    }
-}
-
+/**
+ * @brief Implement mutex unlock in privileged kernel context.
+ * @param m Mutex to operate on.
+ * @returns None.
+ */
 static void kernel_mutex_unlock_impl(struct kernel_mutex *m)
 {
     uint32_t lock = arch_lock();
@@ -1065,19 +1202,11 @@ static void kernel_mutex_unlock_impl(struct kernel_mutex *m)
     }
 }
 
-void kernel_mutex_unlock(struct kernel_mutex *m)
-{
-    if (arch_privileged())
-    {
-        kernel_mutex_unlock_impl(m);
-    }
-
-    else
-    {
-        CALL(MUTEX_UNLOCK, m, 0, 0);
-    }
-}
-
+/**
+ * @brief Implement semaphore wait in privileged kernel context.
+ * @param s Semaphore to operate on.
+ * @returns None.
+ */
 static void kernel_semaphore_wait_impl(struct kernel_semaphore *s)
 {
     for (;;)
@@ -1093,12 +1222,18 @@ static void kernel_semaphore_wait_impl(struct kernel_semaphore *s)
         // Nothing to take yet. Stop being ready until a signal arrives, then
         // go round again, because another waiting thread may take it first.
         self()->waiting_for = s;
-        self()->state = THREAD_BLOCKED;
+        self()->state = PROCESS_BLOCKED;
         arch_unlock(lock);
         arch_pend_switch();
     }
 }
 
+/**
+ * @brief Syscall semaphore wait.
+ * @param s Semaphore to operate on.
+ * @param cancelable Whether cancellation may interrupt the wait.
+ * @returns Result of the operation.
+ */
 static unsigned syscall_semaphore_wait(struct kernel_semaphore *s, bool cancelable)
 {
     if (s == NULL)
@@ -1127,27 +1262,17 @@ static unsigned syscall_semaphore_wait(struct kernel_semaphore *s, bool cancelab
     }
 
     t->waiting_for = s;
-    t->state = THREAD_BLOCKED;
+    t->state = PROCESS_BLOCKED;
     arch_unlock(lock);
     arch_pend_switch();
     return 0;
 }
 
-void kernel_semaphore_wait(struct kernel_semaphore *s)
-{
-    if (arch_privileged())
-    {
-        kernel_semaphore_wait_impl(s);
-    }
-
-    else
-    {
-        while (!CALL(SEMAPHORE_WAIT, s, 0, 0))
-        {
-        }
-    }
-}
-
+/**
+ * @brief Implement semaphore wait cancelable in privileged kernel context.
+ * @param s Semaphore to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool kernel_semaphore_wait_cancelable_impl(struct kernel_semaphore *s)
 {
     for (;;)
@@ -1168,29 +1293,17 @@ static bool kernel_semaphore_wait_cancelable_impl(struct kernel_semaphore *s)
         }
 
         t->waiting_for = s;
-        t->state = THREAD_BLOCKED;
+        t->state = PROCESS_BLOCKED;
         arch_unlock(lock);
         arch_pend_switch();
     }
 }
 
-bool kernel_semaphore_wait_cancelable(struct kernel_semaphore *s)
-{
-    if (arch_privileged())
-    {
-        return kernel_semaphore_wait_cancelable_impl(s);
-    }
-
-    for (;;)
-    {
-        uintptr_t result = CALL(SEMAPHORE_WAIT_CANCELABLE, s, 0, 0);
-        if (result)
-        {
-            return result == 1;
-        }
-    }
-}
-
+/**
+ * @brief Implement semaphore try wait in privileged kernel context.
+ * @param s Semaphore to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool kernel_semaphore_try_wait_impl(struct kernel_semaphore *s)
 {
     uint32_t lock = arch_lock();
@@ -1204,13 +1317,11 @@ static bool kernel_semaphore_try_wait_impl(struct kernel_semaphore *s)
     return available;
 }
 
-// Safe in an interrupt handler: it only takes the kernel lock, which is held
-// with interrupts off, so a handler can never find its own core holding it.
-bool kernel_semaphore_try_wait(struct kernel_semaphore *s)
-{
-    return arch_privileged() ? kernel_semaphore_try_wait_impl(s) : CALL(SEMAPHORE_TRY_WAIT, s, 0, 0);
-}
-
+/**
+ * @brief Implement semaphore signal in privileged kernel context.
+ * @param s Semaphore to operate on.
+ * @returns None.
+ */
 static void kernel_semaphore_signal_impl(struct kernel_semaphore *s)
 {
     uint32_t lock = arch_lock();
@@ -1223,19 +1334,12 @@ static void kernel_semaphore_signal_impl(struct kernel_semaphore *s)
     }
 }
 
-void kernel_semaphore_signal(struct kernel_semaphore *s)
-{
-    if (arch_privileged())
-    {
-        kernel_semaphore_signal_impl(s);
-    }
-
-    else
-    {
-        CALL(SEMAPHORE_SIGNAL, s, 0, 0);
-    }
-}
-
+/**
+ * @brief Heap charge.
+ * @param t Thread to operate on.
+ * @param size Size in bytes.
+ * @returns None.
+ */
 static void heap_charge(struct thread *t, size_t size)
 {
     t->heap_bytes += size;
@@ -1246,6 +1350,10 @@ static void heap_charge(struct thread *t, size_t size)
     }
 }
 
+/**
+ * @brief Free block.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
 static struct heap_block *free_block(void)
 {
     for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
@@ -1259,12 +1367,23 @@ static struct heap_block *free_block(void)
     return NULL;
 }
 
+/**
+ * @brief Owns block.
+ * @param b B supplied by the caller.
+ * @param t Thread to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool owns_block(const struct heap_block *b, const struct thread *t)
 {
     struct thread *owner = process_owner(t);
     return owner && b->owner == owner && b->owner_id == owner->id;
 }
 
+/**
+ * @brief Heap merge.
+ * @param t Thread to operate on.
+ * @returns None.
+ */
 static void heap_merge(struct thread *t)
 {
     for (;;)
@@ -1303,6 +1422,12 @@ static void heap_merge(struct thread *t)
     }
 }
 
+/**
+ * @brief Heap free block.
+ * @param owner Owner supplied by the caller.
+ * @param memory Memory supplied by the caller.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool heap_free_block(struct thread *owner, void *memory)
 {
     for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
@@ -1322,6 +1447,11 @@ static bool heap_free_block(struct thread *owner, void *memory)
     return false;
 }
 
+/**
+ * @brief Heap release.
+ * @param t Thread to operate on.
+ * @returns Result of the operation.
+ */
 static void *heap_release(struct thread *t)
 {
     for (unsigned i = 0; i < KERNEL_MAX_HEAP_BLOCKS; i++)
@@ -1353,6 +1483,12 @@ static void *heap_release(struct thread *t)
     return allocation;
 }
 
+/**
+ * @brief Heap allocate.
+ * @param t Thread to operate on.
+ * @param size Size in bytes.
+ * @returns Result of the operation.
+ */
 static void *heap_allocate(struct thread *t, size_t size)
 {
     if (!t || !t->arena_owned || !size || size > t->heap_size)
@@ -1409,6 +1545,11 @@ static void *heap_allocate(struct thread *t, size_t size)
     return (void *)start;
 }
 
+/**
+ * @brief Implement free in privileged kernel context.
+ * @param memory Memory supplied by the caller.
+ * @returns None.
+ */
 static void kernel_free_impl(void *memory)
 {
     if (memory == NULL)
@@ -1449,29 +1590,20 @@ static void kernel_free_impl(void *memory)
     kernel_message_text_impl("heap", SEVERITY_WARNING, "free rejected: invalid allocation");
 }
 
-void kernel_free(void *memory)
-{
-    if (arch_privileged())
-    {
-        kernel_free_impl(memory);
-    }
-
-    else
-    {
-        CALL(FREE, memory, 0, 0);
-    }
-}
-
+/**
+ * @brief Free ended stacks.
+ * @returns None.
+ */
 static void free_ended_stacks(void)
 {
     void *freed[KERNEL_MAX_PROCESSES];
     unsigned count = 0;
     uint32_t heap_lock = arch_heap_lock();
     uint32_t lock = arch_lock();
-    for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
+    for (unsigned slot = 0; slot < KERNEL_MAX_PROCESSES; slot++)
     {
         struct thread *t = &threads[slot];
-        if (!t->process_owner && t->state == THREAD_UNUSED && !t->on_core && t->thread_stack_allocation)
+        if (!t->process_owner && t->state == PROCESS_UNUSED && !t->on_core && t->thread_stack_allocation)
         {
             freed[count++] = t->thread_stack_allocation;
             thread_stack_bytes -= t->stack_size;
@@ -1485,17 +1617,17 @@ static void free_ended_stacks(void)
         }
     }
 
-    for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
+    for (unsigned slot = 0; slot < KERNEL_MAX_PROCESSES; slot++)
     {
         struct thread *t = &threads[slot];
-        if (t->process_owner && t->state == THREAD_UNUSED && !t->on_core && t->arena_owned)
+        if (t->process_owner && t->state == PROCESS_UNUSED && !t->on_core && t->arena_owned)
         {
             bool children_live = false;
-            for (unsigned child = 0; child < KERNEL_MAX_THREADS; child++)
+            for (unsigned child = 0; child < KERNEL_MAX_PROCESSES; child++)
             {
                 struct thread *c = &threads[child];
                 if (!c->process_owner && c->process_id == t->process_id &&
-                    (c->on_core || c->state != THREAD_UNUSED || c->thread_stack_allocation))
+                    (c->on_core || c->state != PROCESS_UNUSED || c->thread_stack_allocation))
                 {
                     children_live = true;
                     break;
@@ -1517,6 +1649,11 @@ static void free_ended_stacks(void)
     }
 }
 
+/**
+ * @brief Implement malloc in privileged kernel context.
+ * @param size Size in bytes.
+ * @returns Result of the operation.
+ */
 static void *kernel_malloc_impl(size_t size)
 {
     free_ended_stacks();
@@ -1528,11 +1665,11 @@ static void *kernel_malloc_impl(size_t size)
     return memory;
 }
 
-void *kernel_malloc(size_t size)
-{
-    return (void *)(arch_privileged() ? (uintptr_t)kernel_malloc_impl(size) : CALL(MALLOC, size, 0, 0));
-}
-
+/**
+ * @brief Implement heap info in privileged kernel context.
+ * @param info Destination for a snapshot or information structure.
+ * @returns None.
+ */
 static void kernel_heap_info_impl(struct heap_info *info)
 {
     free_ended_stacks();
@@ -1542,14 +1679,14 @@ static void kernel_heap_info_impl(struct heap_info *info)
     info->peak = heap_peak;
     info->stacks = heap_stack_bytes;
     info->thread_stack_bytes = thread_stack_bytes;
-    info->quarantined = 0;
     info->arena_bytes = arena_bytes;
     sample_kernel_stack(arch_core());
     info->kernel_stack_size = 0;
     info->kernel_stack_peak = 0;
     for (unsigned core = 0; core < KERNEL_CORES; core++)
     {
-        uint32_t size, used;
+        uint32_t size; // Size.
+        uint32_t used; // Used.
         arch_kernel_stack_info(core, &size, &used);
         info->kernel_stack_size += size;
         info->kernel_stack_peak += kernel_stack_peak[core];
@@ -1562,25 +1699,16 @@ static void kernel_heap_info_impl(struct heap_info *info)
     info->size = KERNEL_MAX_PROCESSES * KERNEL_ARENA_SIZE;
 }
 
-void kernel_heap_info(struct heap_info *info)
-{
-    if (arch_privileged())
-    {
-        kernel_heap_info_impl(info);
-    }
-
-    else
-    {
-        CALL(HEAP_INFO, info, 0, 0);
-    }
-}
-
+/**
+ * @brief Available process.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
 static struct thread *available_process(void)
 {
-    for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
+    for (unsigned slot = 0; slot < KERNEL_MAX_PROCESSES; slot++)
     {
         struct thread *t = &threads[slot];
-        if (t->state == THREAD_UNUSED && !t->on_core && !t->arena_owned && !t->thread_stack_allocation)
+        if (t->state == PROCESS_UNUSED && !t->on_core && !t->arena_owned && !t->thread_stack_allocation)
         {
             return t;
         }
@@ -1589,11 +1717,19 @@ static struct thread *available_process(void)
     return NULL;
 }
 
-static uint32_t thread_spawn_impl(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
+/**
+ * @brief Thread spawn impl.
+ * @param name Command or execution-context name.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @param stack_size Stack size in bytes.
+ * @returns Result of the operation.
+ */
+static uint32_t thread_spawn_impl(const char *name, process_entry_t entry, void *arg, size_t stack_size)
 {
     struct thread *caller = self();
     struct thread *owner = process_owner(caller);
-    if (!owner || owner->cancel_requested || owner->state == THREAD_EXITING || !name || !entry ||
+    if (!owner || owner->cancel_requested || owner->state == PROCESS_EXITING || !name || !entry ||
         !arch_flash_contains((uintptr_t)entry, 1) ||
         (arg && !process_readable(caller, (uintptr_t)arg, 1)))
     {
@@ -1640,7 +1776,7 @@ static uint32_t thread_spawn_impl(const char *name, thread_entry_t entry, void *
     lock = arch_lock();
     available = available_process();
     owner = process_owner(caller);
-    if (!available || !owner || owner->cancel_requested || owner->state == THREAD_EXITING)
+    if (!available || !owner || owner->cancel_requested || owner->state == PROCESS_EXITING)
     {
         arch_unlock(lock);
         arch_heap_unlock(heap_lock);
@@ -1673,17 +1809,17 @@ static uint32_t thread_spawn_impl(const char *name, thread_entry_t entry, void *
     return id;
 }
 
-uint32_t thread_spawn(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
-{
-    if (arch_privileged())
-    {
-        return thread_spawn_impl(name, entry, arg, stack_size);
-    }
-
-    struct thread_spawn_args args = {name, entry, arg, stack_size};
-    return CALL(THREAD_SPAWN, &args, 0, 0);
-}
-
+/**
+ * @brief Create process.
+ * @param name Command or execution-context name.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @param stack_size Stack size in bytes.
+ * @param heap_size Heap size in bytes.
+ * @param id Object or scheduler identifier.
+ * @param service Service supplied by the caller.
+ * @returns Result of the operation.
+ */
 static struct thread *create_process(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size, uint32_t *id, bool service)
 {
     if (id)
@@ -1811,6 +1947,15 @@ static struct thread *create_process(const char *name, process_entry_t entry, vo
     return available;
 }
 
+/**
+ * @brief Implement create in privileged kernel context.
+ * @param name Command or execution-context name.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @param stack_size Stack size in bytes.
+ * @param heap_size Heap size in bytes.
+ * @returns Nonzero ID on success, or zero when unavailable.
+ */
 static uint32_t process_create_impl(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size)
 {
     uint32_t id;
@@ -1825,57 +1970,16 @@ static uint32_t process_create_impl(const char *name, process_entry_t entry, voi
     return id;
 }
 
-uint32_t kernel_service_create(const char *name, process_entry_t entry, void *arg, size_t stack_size)
-{
-    if (!arch_privileged())
-    {
-        return 0;
-    }
-
-    uint32_t id;
-    create_process(name, entry, arg, stack_size, 0, &id, true);
-    return id;
-}
-
-uint32_t process_create_sized(const char *name, process_entry_t entry, void *arg, size_t stack_size)
-{
-    return process_create_with_heap(name, entry, arg, stack_size, 0);
-}
-
-uint32_t process_create_with_heap(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size)
-{
-    if (arch_privileged())
-    {
-        return process_create_impl(name, entry, arg, stack_size, heap_size);
-    }
-
-    struct process_create_args args = {name, entry, arg, stack_size, heap_size};
-    return CALL(CREATE, &args, 0, 0);
-}
-
-uint32_t process_create(const char *name, process_entry_t entry, void *arg)
-{
-    return process_create_sized(name, entry, arg, KERNEL_STACK_SIZE);
-}
-
-// The parked processes still consume raw pointers. They must be adapted before
-// they can run as processes; never expose these pointers to unprivileged code.
-struct thread *thread_create_sized(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
-{
-    return arch_privileged() ? create_process(name, entry, arg, stack_size, 0, NULL, false) : NULL;
-}
-
-struct thread *thread_create(const char *name, thread_entry_t entry, void *arg)
-{
-    return thread_create_sized(name, entry, arg, KERNEL_STACK_SIZE);
-}
-
-// How much of a stack has ever been used: everything above the part at the
-// bottom that still holds the fill.
+/**
+ * @brief Stack peak.
+ * @param bottom Bottom supplied by the caller.
+ * @param size Size in bytes.
+ * @returns Result of the operation.
+ */
 static uint32_t stack_peak(const uint8_t *bottom, uint32_t size)
 {
-    uint32_t untouched = 0;
-    const uint32_t fill = (uint32_t)STACK_FILL * 0x01010101u;
+    uint32_t untouched = 0; // Untouched.
+    const uint32_t fill = (uint32_t)STACK_FILL * 0x01010101u; // Fill.
     while (untouched + sizeof fill <= size)
     {
         uint32_t word;
@@ -1896,10 +2000,16 @@ static uint32_t stack_peak(const uint8_t *bottom, uint32_t size)
     return size - untouched;
 }
 
+/**
+ * @brief Implement process info in privileged kernel context.
+ * @param info Destination for a snapshot or information structure.
+ * @param max Maximum entries to return.
+ * @returns Result of the operation.
+ */
 static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
 {
-    const uint8_t *stack_bottom[KERNEL_MAX_PROCESS_INFO];
-    unsigned count = 0;
+    const uint8_t *stack_bottom[KERNEL_MAX_PROCESS_INFO]; // Stack bottom.
+    unsigned count = 0; // Successful publications, or number of entries according to context.
 
     if (max > KERNEL_MAX_PROCESS_INFO)
     {
@@ -1907,15 +2017,15 @@ static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
     }
 
     // Stack blocks must not be freed or reused while we scan them below.
-    uint32_t heap_lock = arch_heap_lock();
+    uint32_t heap_lock = arch_heap_lock(); // Heap lock.
     kernel_mutex_lock_impl(&heap_mutex);
     // Locked so that the whole snapshot is of one instant
-    uint32_t lock = arch_lock();
-    uint32_t now = arch_micros();
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS + KERNEL_CORES && count < max; i++)
+    uint32_t lock = arch_lock(); // Lock.
+    uint32_t now = arch_micros(); // Now.
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES + KERNEL_CORES && count < max; i++)
     {
-        const struct thread *t = i < KERNEL_MAX_THREADS ? &threads[i] : &idle[i - KERNEL_MAX_THREADS];
-        if (t->state == THREAD_UNUSED || t->stack_limit == NULL)
+        const struct thread *t = i < KERNEL_MAX_PROCESSES ? &threads[i] : &idle[i - KERNEL_MAX_PROCESSES];
+        if (t->state == PROCESS_UNUSED || t->stack_limit == NULL)
         {
             continue;
         }
@@ -1925,7 +2035,7 @@ static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
         info[count].parent_id = t->parent_id;
         copy_process_name(info[count].name_storage, t->name);
         info[count].name = info[count].name_storage;
-        info[count].idle = i >= KERNEL_MAX_THREADS;
+        info[count].idle = i >= KERNEL_MAX_PROCESSES;
         info[count].state = t->state;
         info[count].running = t->on_core;
         info[count].cancel_requested = t->cancel_requested;
@@ -1937,7 +2047,7 @@ static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
         if (!info[count].idle)
         {
             info[count].cpu_wait_us = t->cpu_wait_us;
-            if (t->state == THREAD_READY && !t->on_core && t->ready_waiting)
+            if (t->state == PROCESS_READY && !t->on_core && t->ready_waiting)
             {
                 info[count].cpu_wait_us += (uint32_t)(now - t->ready_since);
             }
@@ -1972,44 +2082,31 @@ static unsigned kernel_process_info_impl(process_info_t *info, unsigned max)
     kernel_mutex_unlock_impl(&heap_mutex);
     arch_heap_unlock(heap_lock);
     heap_operation_end();
-    return count;
+    return count; // Successful publications, or number of entries according to context.
 }
 
-unsigned kernel_process_info(process_info_t *info, unsigned max)
-{
-    if (arch_privileged())
-    {
-        return kernel_process_info_impl(info, max);
-    }
-
-    return CALL(PROCESS_INFO, info, max, 0);
-}
-
+/**
+ * @brief Implement cpu info in privileged kernel context.
+ * @param info Destination for a snapshot or information structure.
+ * @returns None.
+ */
 static void kernel_cpu_info_impl(struct cpu_info *info)
 {
     arch_cpu_info(info);
     info->cores = KERNEL_CORES;
 }
 
-void kernel_cpu_info(struct cpu_info *info)
-{
-    if (arch_privileged())
-    {
-        kernel_cpu_info_impl(info);
-    }
-
-    else
-    {
-        CALL(CPU_INFO, info, 0, 0);
-    }
-}
-
-// Copy bytes into the ring, starting at a position. The ring has no end: a
-// copy that reaches the last byte of the buffer carries on at its first.
+/**
+ * @brief Ring write.
+ * @param position Cursor, byte, or message position.
+ * @param data Bytes to process.
+ * @param size Size in bytes.
+ * @returns None.
+ */
 static void ring_write(uint64_t position, const void *data, size_t size)
 {
-    const uint8_t *bytes = data;
-    size_t index = (size_t)(position % DMESG_RING_BUFFER_SIZE);
+    const uint8_t *bytes = data; // Bytes.
+    size_t index = (size_t)(position % DMESG_RING_BUFFER_SIZE); // Zero-based registration index.
     for (size_t i = 0; i < size; i++)
     {
         dmesg_ring_buffer[index] = bytes[i];
@@ -2020,11 +2117,17 @@ static void ring_write(uint64_t position, const void *data, size_t size)
     }
 }
 
-// The same, copying out of the ring.
+/**
+ * @brief Ring read.
+ * @param position Cursor, byte, or message position.
+ * @param data Bytes to process.
+ * @param size Size in bytes.
+ * @returns None.
+ */
 static void ring_read(uint64_t position, void *data, size_t size)
 {
-    uint8_t *bytes = data;
-    size_t index = (size_t)(position % DMESG_RING_BUFFER_SIZE);
+    uint8_t *bytes = data; // Bytes.
+    size_t index = (size_t)(position % DMESG_RING_BUFFER_SIZE); // Zero-based registration index.
     for (size_t i = 0; i < size; i++)
     {
         bytes[i] = dmesg_ring_buffer[index];
@@ -2035,22 +2138,34 @@ static void ring_read(uint64_t position, void *data, size_t size)
     }
 }
 
-// The length of a string, or `limit` if it is longer than that.
+/**
+ * @brief Length up to.
+ * @param text NUL-terminated text.
+ * @param limit Limit supplied by the caller.
+ * @returns Result of the operation.
+ */
 static size_t length_up_to(const char *text, size_t limit)
 {
-    size_t length = 0;
+    size_t length = 0; // Number of bytes in the editable command line.
     while (length < limit && text[length])
     {
         length++;
     }
 
-    return length;
+    return length; // Number of bytes in the editable command line.
 }
 
+/**
+ * @brief Implement message text in privileged kernel context.
+ * @param category Message category.
+ * @param severity Severity of the message.
+ * @param message NUL-terminated message.
+ * @returns None.
+ */
 static void kernel_message_text_impl(const char *category, enum severity severity, const char *message)
 {
-    size_t category_length = length_up_to(category, KERNEL_MESSAGE_CATEGORY_SIZE - 1);
-    size_t text_length = length_up_to(message, KERNEL_MESSAGE_TEXT_SIZE - 1);
+    size_t category_length = length_up_to(category, KERNEL_MESSAGE_CATEGORY_SIZE - 1); // Number of category bytes in this packed message.
+    size_t text_length = length_up_to(message, KERNEL_MESSAGE_TEXT_SIZE - 1); // Text length.
     struct message_header header = {
         .size = (uint16_t)(sizeof header + category_length + text_length),
         .severity = (uint8_t)severity,
@@ -2082,40 +2197,12 @@ static void kernel_message_text_impl(const char *category, enum severity severit
     }
 }
 
-void kernel_message_text(const char *category, enum severity severity, const char *message)
-{
-    if (arch_privileged())
-    {
-        kernel_message_text_impl(category, severity, message);
-    }
-
-    else
-    {
-        CALL(MESSAGE_TEXT, category, severity, message);
-    }
-}
-
-void kernel_messagev(const char *category, enum severity severity, const char *format, va_list args)
-{
-    char text[KERNEL_MESSAGE_TEXT_SIZE];
-    int length = vsnprintf(text, sizeof text, format, args);
-    if (length < 0)
-    {
-        kernel_message_text(category, SEVERITY_ERROR, "message: formatting failed");
-        return;
-    }
-
-    kernel_message_text(category, severity, text);
-}
-
-void kernel_message(const char *category, enum severity severity, const char *format, ...)
-{
-    va_list args;
-    va_start(args, format);
-    kernel_messagev(category, severity, format, args);
-    va_end(args);
-}
-
+/**
+ * @brief Implement message read in privileged kernel context.
+ * @param position Cursor, byte, or message position.
+ * @param info Destination for a snapshot or information structure.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool kernel_message_read_impl(uint64_t *position, struct message_info *info)
 {
     uint32_t lock = arch_lock();
@@ -2145,26 +2232,11 @@ static bool kernel_message_read_impl(uint64_t *position, struct message_info *in
     return found;
 }
 
-bool kernel_message_read(uint64_t *position, struct message_info *info)
-{
-    return arch_privileged() ? kernel_message_read_impl(position, info) : CALL(MESSAGE_READ, position, info, 0);
-}
-
-uint32_t kernel_ticks(void)
-{
-    return arch_privileged() ? ticks : CALL(TICKS, 0, 0, 0);
-}
-
-uint32_t kernel_idle_ticks(unsigned core)
-{
-    if (!arch_privileged())
-    {
-        return CALL(IDLE_TICKS, core, 0, 0);
-    }
-
-    return core < KERNEL_CORES ? idle_ticks[core] : 0;
-}
-
+/**
+ * @brief Implement load info in privileged kernel context.
+ * @param info Destination for a snapshot or information structure.
+ * @returns None.
+ */
 static void kernel_load_info_impl(struct kernel_load *info)
 {
     uint32_t lock = arch_lock();
@@ -2172,7 +2244,6 @@ static void kernel_load_info_impl(struct kernel_load *info)
     uint32_t now = arch_micros();
     for (unsigned core = 0; core < KERNEL_CORES; core++)
     {
-        info->idle[core] = idle_ticks[core];
         info->idle_us[core] = idle[core].cpu_us;
         if (kernel_current[core] == &idle[core])
         {
@@ -2183,6 +2254,1383 @@ static void kernel_load_info_impl(struct kernel_load *info)
     arch_unlock(lock);
 }
 
+/**
+ * @brief Fault reason.
+ * @param t Thread to operate on.
+ * @param cfsr Configurable Fault Status Register value.
+ * @param address Fault address when available.
+ * @param kind Fault category.
+ * @returns Result of the operation.
+ */
+static const char *fault_reason(const struct thread *t, uint32_t cfsr, uint32_t address, unsigned kind)
+{
+    if (cfsr & FAULT_CFSR_DIVBYZERO)
+    {
+        return "Divide by Zero";
+    }
+
+    if ((cfsr & FAULT_CFSR_STKOF) ||
+        ((kind == 1 || kind == 3) && (cfsr & (FAULT_CFSR_MUNSTKERR | FAULT_CFSR_MSTKERR))))
+    {
+        return "Stack Overflow";
+    }
+
+    if ((kind == 1 || kind == 3) && (cfsr & FAULT_CFSR_MMARVALID) && t->arena &&
+        (uint32_t)(address - (uint32_t)(uintptr_t)t->arena) < KERNEL_ARENA_GUARD)
+    {
+        return "Stack Overflow";
+    }
+
+    if ((kind == 1 || kind == 3) && (cfsr & (FAULT_CFSR_IACCVIOL | FAULT_CFSR_DACCVIOL)))
+    {
+        return "Segmentation Fault";
+    }
+
+    return NULL;
+}
+
+/**
+ * @brief Report process fault.
+ * @param name Command or execution-context name.
+ * @param id Object or scheduler identifier.
+ * @param cfsr Configurable Fault Status Register value.
+ * @param address Fault address when available.
+ * @param pc Faulting program counter.
+ * @param kind Fault category.
+ * @param reason Human-readable fault reason.
+ * @returns None.
+ */
+static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason)
+{
+    char message[160]; // Message.
+    if (kind)
+    {
+        const char *fault = kind == 1 ? "MemManage" : kind == 2 ? "UsageFault"
+                                                                : "HardFault";
+        snprintf(message, sizeof message, "%s (pid %lu): %s CFSR=%08lx PC=%08lx addr=%08lx%s%s",
+                 name, (unsigned long)id, fault, (unsigned long)cfsr, (unsigned long)pc, (unsigned long)address,
+                 reason ? "; " : "", reason ? reason : "");
+    }
+
+    else
+    {
+        snprintf(message, sizeof message, "%s (pid %lu): memory protection fault%s%s",
+                 name, (unsigned long)id, reason ? "; " : "", reason ? reason : "");
+    }
+
+    kernel_message_text_impl("process", SEVERITY_ERROR, message);
+    size_t length = strlen(message); // Number of bytes in the editable command line.
+    if (length + 1 < sizeof message)
+    {
+        message[length++] = '\n';
+        message[length] = '\0';
+    }
+
+    console_queue(message, length);
+}
+
+/**
+ * @brief Handle key valid for the packed shared-value pool.
+ * @param key Shared value key.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+static bool shared_key_valid(const char *key)
+{
+    if (!key || !key[0])
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < SHARED_KEY_SIZE; i++)
+    {
+        unsigned char character = (unsigned char)key[i];
+        if (!character)
+        {
+            return true;
+        }
+
+        if (character < 0x20 || character > 0x7e)
+        {
+            return false;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * @brief Handle entry size for the packed shared-value pool.
+ * @param entry Entry function.
+ * @returns Packed header plus reserved payload size.
+ */
+static size_t shared_entry_size(const struct shared_memory_value *entry)
+{
+    return SHARED_VALUE_HEADER_SIZE + entry->max_len;
+}
+
+/**
+ * @brief Handle entry at for the packed shared-value pool.
+ * @param offset Offset supplied by the caller.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
+static struct shared_memory_value *shared_entry_at(size_t offset)
+{
+    return (struct shared_memory_value *)(shared_pool + offset);
+}
+
+/**
+ * @brief Handle find for the packed shared-value pool.
+ * @param key Shared value key.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
+static struct shared_memory_value *shared_find(const char *key)
+{
+    size_t offset = 0; // Offset.
+    while (offset < shared_pool_used)
+    {
+        struct shared_memory_value *entry = shared_entry_at(offset);
+        if (strcmp(entry->key, key) == 0)
+        {
+            return entry;
+        }
+
+        offset += shared_entry_size(entry);
+    }
+
+    return NULL;
+}
+
+/**
+ * @brief Handle at index for the packed shared-value pool.
+ * @param index Zero-based index.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
+static struct shared_memory_value *shared_at_index(uint32_t index)
+{
+    size_t offset = 0; // Offset.
+    for (uint32_t i = 0; offset < shared_pool_used; i++)
+    {
+        struct shared_memory_value *entry = shared_entry_at(offset);
+        if (i == index)
+        {
+            return entry;
+        }
+
+        offset += shared_entry_size(entry);
+    }
+
+    return NULL;
+}
+
+/**
+ * @brief Handle register impl for the packed shared-value pool.
+ * @param key Shared value key.
+ * @param type Shared value type.
+ * @param max_len Registered maximum payload length.
+ * @returns Status code describing the result.
+ */
+static enum shared_status shared_register_impl(const char *key, enum shared_type type, size_t max_len)
+{
+    if (!shared_key_valid(key) || type < SHARED_TYPE_BOOL || type > SHARED_TYPE_BYTES)
+    {
+        return SHARED_INVALID;
+    }
+
+    size_t fixed = shared_type_size(type); // Fixed.
+    if (fixed)
+    {
+        if (max_len && max_len != fixed)
+        {
+            return SHARED_TYPE_MISMATCH;
+        }
+
+        max_len = fixed;
+    }
+
+    else if (!max_len || max_len > SHARED_VALUE_MAX_SIZE)
+    {
+        return SHARED_TOO_LARGE;
+    }
+
+    uint32_t lock = arch_lock(); // Lock.
+    struct shared_memory_value *entry = shared_find(key); // Function executed when the process or thread starts.
+    if (entry)
+    {
+        enum shared_status status = entry->type == type && entry->max_len == max_len ? SHARED_OK : SHARED_EXISTS;
+        arch_unlock(lock);
+        return status;
+    }
+
+    size_t size = SHARED_VALUE_HEADER_SIZE + max_len; // Size in bytes.
+    if (size > sizeof shared_pool - shared_pool_used || shared_pool_count > UINT8_MAX)
+    {
+        arch_unlock(lock);
+        return SHARED_FULL;
+    }
+
+    entry = shared_entry_at(shared_pool_used);
+    memset(entry, 0, size);
+    size_t length = strlen(key); // Number of bytes in the editable command line.
+    memcpy(entry->key, key, length + 1);
+    entry->type = (uint8_t)type;
+    entry->max_len = (uint16_t)max_len;
+    entry->index = (uint8_t)shared_pool_count;
+    shared_pool_used += size;
+    shared_pool_count++;
+    arch_unlock(lock);
+    return SHARED_OK; // Shared dictionary result: ok.
+}
+
+/**
+ * @brief Handle publish impl for the packed shared-value pool.
+ * @param key Shared value key.
+ * @param value Value to publish or assign.
+ * @param len Payload length in bytes.
+ * @returns Status code describing the result.
+ */
+static enum shared_status shared_publish_impl(const char *key, const void *value, size_t len)
+{
+    if (!shared_key_valid(key) || (len && !value))
+    {
+        return SHARED_INVALID;
+    }
+
+    if (len > SHARED_VALUE_MAX_SIZE)
+    {
+        return SHARED_TOO_LARGE;
+    }
+
+    uint32_t lock = arch_lock(); // Lock.
+    struct shared_memory_value *entry = shared_find(key); // Function executed when the process or thread starts.
+    if (!entry)
+    {
+        arch_unlock(lock);
+        return SHARED_NOT_FOUND;
+    }
+
+    size_t fixed = shared_type_size((enum shared_type)entry->type); // Fixed.
+    if ((fixed && len != fixed) || (!fixed && len > entry->max_len))
+    {
+        arch_unlock(lock);
+        return fixed ? SHARED_TYPE_MISMATCH : SHARED_TOO_LARGE;
+    }
+
+    if (len)
+    {
+        memcpy(entry->value, value, len);
+    }
+
+    entry->len = (uint16_t)len;
+    entry->timestamp = uptime_ticks * KERNEL_TICK_MS * 1000;
+    if (entry->count < UINT32_MAX)
+    {
+        entry->count++;
+    }
+
+    arch_unlock(lock);
+    return SHARED_OK; // Shared dictionary result: ok.
+}
+
+/**
+ * @brief Handle copy for the packed shared-value pool.
+ * @param entry Entry function.
+ * @param out Destination populated on success.
+ * @param capacity Destination capacity in bytes.
+ * @returns Status code describing the result.
+ */
+static enum shared_status shared_copy(const struct shared_memory_value *entry, struct shared_memory_value *out, size_t capacity)
+{
+    if (!entry)
+    {
+        return SHARED_NOT_FOUND;
+    }
+
+    if (!out)
+    {
+        return SHARED_INVALID;
+    }
+
+    if (capacity < SHARED_VALUE_HEADER_SIZE)
+    {
+        return SHARED_TOO_SMALL;
+    }
+
+    memcpy(out, entry, SHARED_VALUE_HEADER_SIZE);
+    if (capacity - SHARED_VALUE_HEADER_SIZE < entry->len)
+    {
+        return SHARED_TOO_SMALL;
+    }
+
+    if (entry->len)
+    {
+        memcpy(out->value, entry->value, entry->len);
+    }
+
+    return SHARED_OK; // Shared dictionary result: ok.
+}
+
+/**
+ * @brief Handle read impl for the packed shared-value pool.
+ * @param key Shared value key.
+ * @param out Destination populated on success.
+ * @param capacity Destination capacity in bytes.
+ * @returns Status code describing the result.
+ */
+static enum shared_status shared_read_impl(const char *key, struct shared_memory_value *out, size_t capacity)
+{
+    if (!shared_key_valid(key))
+    {
+        return SHARED_INVALID;
+    }
+
+    uint32_t lock = arch_lock(); // Lock.
+    enum shared_status status = shared_copy(shared_find(key), out, capacity); // Status.
+    arch_unlock(lock);
+    return status;
+}
+
+/**
+ * @brief Handle snapshot impl for the packed shared-value pool.
+ * @param index Zero-based index.
+ * @param out Destination populated on success.
+ * @param capacity Destination capacity in bytes.
+ * @returns Status code describing the result.
+ */
+static enum shared_status shared_snapshot_impl(uint32_t index, struct shared_memory_value *out, size_t capacity)
+{
+    uint32_t lock = arch_lock(); // Lock.
+    enum shared_status status = shared_copy(shared_at_index(index), out, capacity); // Status.
+    arch_unlock(lock);
+    return status;
+}
+
+/**
+ * @brief Handle info impl for the packed shared-value pool.
+ * @param info Destination for a snapshot or information structure.
+ * @returns Status code describing the result.
+ */
+static enum shared_status shared_info_impl(struct shared_pool_info *info)
+{
+    if (!info)
+    {
+        return SHARED_INVALID;
+    }
+
+    uint32_t lock = arch_lock(); // Lock.
+    *info = (struct shared_pool_info){
+        .capacity = SHARED_POOL_SIZE,
+        .used = shared_pool_used,
+        .count = shared_pool_count,
+        .now_us = uptime_ticks * KERNEL_TICK_MS * 1000,
+    };
+    arch_unlock(lock);
+    return SHARED_OK;
+}
+
+/**
+ * @brief Console queue.
+ * @param text NUL-terminated text.
+ * @param size Size in bytes.
+ * @returns Result of the operation.
+ */
+static size_t console_queue(const char *text, size_t size)
+{
+    size_t queued = 0; // Queued.
+    uint32_t lock = arch_lock(); // Lock.
+    while (queued < size)
+    {
+        size_t next = (console_tail + 1) % sizeof console_output;
+        if (next == console_head)
+        {
+            break;
+        }
+
+        console_output[console_tail] = text[queued++];
+        console_tail = next;
+    }
+
+    arch_unlock(lock);
+    return queued;
+}
+
+/**
+ * @brief Drain queued process output from a kernel-owned buffer.
+ * @returns None.
+ */
+static __attribute__((noinline)) void kernel_console_drain_impl(void)
+{
+    char output[256]; // Output.
+    for (unsigned pass = 0; pass < sizeof console_output / sizeof output; pass++)
+    {
+        uint32_t lock = arch_lock();
+        size_t length = 0;
+        while (console_head != console_tail && length < sizeof output)
+        {
+            output[length++] = console_output[console_head];
+            console_head = (console_head + 1) % sizeof console_output;
+        }
+
+        arch_unlock(lock);
+        if (!length)
+        {
+            return;
+        }
+
+        fwrite(output, 1, length, stdout);
+    }
+}
+
+/**
+ * @brief Validate and execute a system call in privileged context.
+ * @param number Number supplied by the caller.
+ * @param a A supplied by the caller.
+ * @param b B supplied by the caller.
+ * @param c C supplied by the caller.
+ * @returns Result of the operation.
+ */
+static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr_t b, uintptr_t c)
+{
+    struct thread *caller = self(); // Caller.
+    switch (number)
+    {
+    case KERNEL_SYSCALL_CREATE:
+        if (a && process_writable(caller, a, sizeof(struct process_create_args)))
+        {
+            const struct process_create_args *args = (const struct process_create_args *)a;
+            if (process_string(caller, args->name, KERNEL_PROCESS_NAME_SIZE, false) &&
+                arch_flash_contains((uintptr_t)args->entry, 1) &&
+                (!args->arg || arch_flash_contains((uintptr_t)args->arg, 1) ||
+                 range_contains((uintptr_t)shared_memory, sizeof shared_memory, (uintptr_t)args->arg, 1)))
+            {
+                return process_create_impl(args->name, args->entry, args->arg, args->stack_size, args->heap_size);
+            }
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_EXIT:
+        process_exit_impl();
+        break;
+
+    case KERNEL_SYSCALL_KILL:
+        return process_kill_impl(a);
+
+    case KERNEL_SYSCALL_CANCEL:
+        return process_cancel_impl(a);
+
+    case KERNEL_SYSCALL_CANCELLED:
+        return process_cancelled_impl();
+
+    case KERNEL_SYSCALL_CANCEL_REQUESTED:
+        return process_cancel_requested_impl(a);
+
+    case KERNEL_SYSCALL_EXISTS:
+        return process_exists_impl(a);
+
+    case KERNEL_SYSCALL_CURRENT_ID:
+        return process_current_id_impl();
+
+    case KERNEL_SYSCALL_THREAD_CURRENT_ID:
+        return caller && caller->process_id ? caller->id : 0;
+
+    case KERNEL_SYSCALL_THREAD_SPAWN:
+        if (a && process_writable(caller, a, sizeof(struct thread_spawn_args)))
+        {
+            const struct thread_spawn_args *args = (const struct thread_spawn_args *)a;
+            if (process_string(caller, args->name, KERNEL_PROCESS_NAME_SIZE, false) &&
+                arch_flash_contains((uintptr_t)args->entry, 1) &&
+                (!args->arg || process_readable(caller, (uintptr_t)args->arg, 1)))
+            {
+                return thread_spawn_impl(args->name, args->entry, args->arg, args->stack_size);
+            }
+        }
+
+        return 0;
+
+    case KERNEL_SYSCALL_IS_IDLE:
+        return kernel_is_idle_impl(a);
+
+    case KERNEL_SYSCALL_SERVICE:
+        return kernel_process_service(a);
+
+    case KERNEL_SYSCALL_YIELD:
+        arch_pend_switch();
+        break;
+
+    case KERNEL_SYSCALL_SLEEP:
+        thread_sleep_impl(a);
+        break;
+
+    case KERNEL_SYSCALL_MUTEX_LOCK:
+        if (!a || !process_writable(caller, a, sizeof(struct kernel_mutex)))
+        {
+            return 2;
+        }
+
+        return syscall_mutex_lock((struct kernel_mutex *)a, false);
+
+    case KERNEL_SYSCALL_MUTEX_TRY_LOCK:
+        return a && process_writable(caller, a, sizeof(struct kernel_mutex)) &&
+               kernel_mutex_try_lock_impl((struct kernel_mutex *)a);
+
+    case KERNEL_SYSCALL_MUTEX_LOCK_CANCELABLE:
+        if (!a || !process_writable(caller, a, sizeof(struct kernel_mutex)))
+        {
+            return 2;
+        }
+
+        if (syscall_mutex_lock((struct kernel_mutex *)a, true))
+        {
+            return ((struct kernel_mutex *)a)->owner == self() ? 1 : 2;
+        }
+
+        return 0;
+
+    case KERNEL_SYSCALL_MUTEX_UNLOCK:
+        if (a && process_writable(caller, a, sizeof(struct kernel_mutex)))
+        {
+            kernel_mutex_unlock_impl((struct kernel_mutex *)a);
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_SEMAPHORE_WAIT:
+    case KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE:
+        if (a && process_writable(caller, a, sizeof(struct kernel_semaphore)))
+        {
+            return syscall_semaphore_wait((struct kernel_semaphore *)a, number == KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE);
+        }
+
+        return 2;
+
+    case KERNEL_SYSCALL_SEMAPHORE_TRY_WAIT:
+        return a && process_writable(caller, a, sizeof(struct kernel_semaphore)) &&
+               kernel_semaphore_try_wait_impl((struct kernel_semaphore *)a);
+
+    case KERNEL_SYSCALL_SEMAPHORE_SIGNAL:
+        if (a && process_writable(caller, a, sizeof(struct kernel_semaphore)))
+        {
+            kernel_semaphore_signal_impl((struct kernel_semaphore *)a);
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_PROCESS_INFO:
+        if (a)
+        {
+            if (b > KERNEL_MAX_PROCESS_INFO)
+            {
+                b = KERNEL_MAX_PROCESS_INFO;
+            }
+
+            if (process_writable(caller, a, b * sizeof(process_info_t)))
+            {
+                return kernel_process_info_impl((process_info_t *)a, b);
+            }
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_MALLOC:
+        return (uintptr_t)kernel_malloc_impl(a);
+
+    case KERNEL_SYSCALL_FREE:
+        kernel_free_impl((void *)a);
+        break;
+
+    case KERNEL_SYSCALL_HEAP_INFO:
+        if (a && process_writable(caller, a, sizeof(struct heap_info)))
+        {
+            kernel_heap_info_impl((struct heap_info *)a);
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_CPU_INFO:
+        if (a && process_writable(caller, a, sizeof(struct cpu_info)))
+        {
+            kernel_cpu_info_impl((struct cpu_info *)a);
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_MESSAGE_TEXT:
+        if (a && c && process_string(caller, (const char *)a, KERNEL_MESSAGE_CATEGORY_SIZE, false) &&
+            process_string(caller, (const char *)c, KERNEL_MESSAGE_TEXT_SIZE, false))
+        {
+            kernel_message_text_impl((const char *)a, (enum severity)b, (const char *)c);
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_MESSAGE_READ:
+        if (a && b && process_writable(caller, a, sizeof(uint64_t)) &&
+            process_writable(caller, b, sizeof(struct message_info)))
+        {
+            return kernel_message_read_impl((uint64_t *)a, (struct message_info *)b);
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_TICKS:
+        return ticks;
+
+    case KERNEL_SYSCALL_LOAD_INFO:
+        if (a && process_writable(caller, a, sizeof(struct kernel_load)))
+        {
+            kernel_load_info_impl((struct kernel_load *)a);
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_STARTED:
+        return started;
+
+    case KERNEL_SYSCALL_SHARED_MEMORY:
+        if (a && !process_writable(caller, a, sizeof(size_t)))
+        {
+            break;
+        }
+
+        if (a)
+        {
+            *(size_t *)a = sizeof shared_memory - KERNEL_SHARED_RESERVED_SIZE;
+        }
+
+        return (uintptr_t)(shared_memory + KERNEL_SHARED_RESERVED_SIZE);
+
+    case KERNEL_SYSCALL_SHARED_REGISTER:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false))
+        {
+            return shared_register_impl((const char *)a, (enum shared_type)b, c);
+        }
+
+        return SHARED_INVALID;
+
+    case KERNEL_SYSCALL_SHARED_PUBLISH:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false) &&
+            (!c || (b && c <= SHARED_VALUE_MAX_SIZE && process_readable(caller, b, c))))
+        {
+            return shared_publish_impl((const char *)a, (const void *)b, c);
+        }
+
+        return c > SHARED_VALUE_MAX_SIZE ? SHARED_TOO_LARGE : SHARED_INVALID;
+
+    case KERNEL_SYSCALL_SHARED_READ:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false) &&
+            b && c >= SHARED_VALUE_HEADER_SIZE &&
+            process_writable(caller, b, c > SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE ? SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE : c))
+        {
+            return shared_read_impl((const char *)a, (struct shared_memory_value *)b, c);
+        }
+
+        return b && c < SHARED_VALUE_HEADER_SIZE ? SHARED_TOO_SMALL : SHARED_INVALID;
+
+    case KERNEL_SYSCALL_SHARED_SNAPSHOT:
+        if (b && c >= SHARED_VALUE_HEADER_SIZE &&
+            process_writable(caller, b, c > SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE ? SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE : c))
+        {
+            return shared_snapshot_impl((uint32_t)a, (struct shared_memory_value *)b, c);
+        }
+
+        return b && c < SHARED_VALUE_HEADER_SIZE ? SHARED_TOO_SMALL : SHARED_INVALID;
+
+    case KERNEL_SYSCALL_SHARED_COUNT:
+        return shared_count();
+
+    case KERNEL_SYSCALL_SHARED_INFO:
+        if (a && process_writable(caller, a, sizeof(struct shared_pool_info)))
+        {
+            return shared_info_impl((struct shared_pool_info *)a);
+        }
+
+        return SHARED_INVALID;
+
+    case KERNEL_SYSCALL_STORAGE_GET:
+        return (uintptr_t)(process_owner(caller) ? process_owner(caller)->storage : NULL);
+
+    case KERNEL_SYSCALL_STORAGE_SET:
+        if (process_owner(caller) && (!a || process_writable(caller, a, 1)))
+        {
+            process_owner(caller)->storage = (void *)a;
+        }
+
+        break;
+
+    case KERNEL_SYSCALL_CONSOLE_WRITE:
+        if (a && b && b <= 512 && process_string(caller, (const char *)a, b, false))
+        {
+            return console_queue((const char *)a, b);
+        }
+
+        kernel_message_text_impl("console", SEVERITY_ERROR, "invalid process output buffer");
+        if (caller && !caller->privileged)
+        {
+            kernel_process_fault();
+        }
+
+        return CONSOLE_INVALID;
+
+    case KERNEL_SYSCALL_USBBOOT:
+        arch_usbboot();
+        break;
+
+    case KERNEL_SYSCALL_ALARM_CREATE:
+        return kernel_alarm_create_impl(a);
+
+    case KERNEL_SYSCALL_ALARM_WAIT:
+        return kernel_alarm_wait_impl(a);
+
+    case KERNEL_SYSCALL_ALARM_CANCEL:
+        return kernel_alarm_cancel_impl(a);
+
+    default:
+        kernel_message_text_impl("syscall", SEVERITY_WARNING, "unknown syscall");
+        break;
+    }
+
+    return 0; // 0.
+}
+
+/**
+ * @brief Create a repeating hardware alarm owned by the calling process.
+ * @param period_ms Repeating period in milliseconds.
+ * @returns Nonzero ID on success, or zero when unavailable.
+ */
+uint32_t kernel_alarm_create(uint32_t period_ms)
+{
+    return arch_privileged() ? kernel_alarm_create_impl(period_ms) : CALL(ALARM_CREATE, period_ms, 0, 0);
+}
+
+/**
+ * @brief Cancel an alarm owned by the calling process.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_alarm_cancel(uint32_t id)
+{
+    return arch_privileged() ? kernel_alarm_cancel_impl(id) : CALL(ALARM_CANCEL, id, 0, 0);
+}
+
+/**
+ * @brief Signal the matching process alarm and return its next hardware deadline.
+ * @param token Unique token passed to the hardware callback.
+ * @returns Negative microsecond delay to repeat, or zero to stop.
+ */
+int64_t kernel_alarm_fired(uint32_t token)
+{
+    uint32_t lock = arch_lock();
+    int64_t delay = 0;
+    bool woke = false;
+    struct kernel_alarm *alarm = find_alarm(token);
+    if (alarm)
+    {
+        delay = -(int64_t)alarm->period_ms * 1000;
+        alarm->signal.count = 1;
+        woke = wake_waiters(&alarm->signal);
+    }
+
+    arch_unlock(lock);
+    if (woke)
+    {
+        arch_wake_cores();
+    }
+
+    return delay;
+}
+
+/**
+ * @brief Wait for an alarm signal or cancellation.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_alarm_wait(uint32_t id)
+{
+    for (;;)
+    {
+        uintptr_t result = arch_privileged() ? kernel_alarm_wait_impl(id) : CALL(ALARM_WAIT, id, 0, 0);
+        if (result)
+        {
+            return result == 1;
+        }
+    }
+}
+
+/**
+ * @brief Perform exit for process management.
+ * @returns None.
+ */
+void process_exit(void)
+{
+    if (!arch_privileged())
+    {
+        CALL(EXIT, 0, 0, 0);
+    }
+
+    else
+    {
+        process_exit_impl();
+    }
+
+    panic("process_exit: a process ran again after ending");
+}
+
+/**
+ * @brief Perform kill for process management.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool process_kill(uint32_t id)
+{
+    return arch_privileged() ? process_kill_impl(id) : CALL(KILL, id, 0, 0);
+}
+
+/**
+ * @brief Perform cancel for process management.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool process_cancel(uint32_t id)
+{
+    return arch_privileged() ? process_cancel_impl(id) : CALL(CANCEL, id, 0, 0);
+}
+
+/**
+ * @brief Perform cancelled for process management.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool process_cancelled(void)
+{
+    return arch_privileged() ? process_cancelled_impl() : CALL(CANCELLED, 0, 0, 0);
+}
+
+/**
+ * @brief Perform cancel requested for process management.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool process_cancel_requested(uint32_t id)
+{
+    return arch_privileged() ? process_cancel_requested_impl(id) : CALL(CANCEL_REQUESTED, id, 0, 0);
+}
+
+/**
+ * @brief Perform exists for process management.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool process_exists(uint32_t id)
+{
+    return arch_privileged() ? process_exists_impl(id) : CALL(EXISTS, id, 0, 0);
+}
+
+/**
+ * @brief Perform current id for process management.
+ * @returns Result of the operation.
+ */
+uint32_t process_current_id(void)
+{
+    return arch_privileged() ? process_current_id_impl() : CALL(CURRENT_ID, 0, 0, 0);
+}
+
+/**
+ * @brief Thread current id.
+ * @returns Result of the operation.
+ */
+uint32_t thread_current_id(void)
+{
+    if (!arch_privileged())
+    {
+        return CALL(THREAD_CURRENT_ID, 0, 0, 0);
+    }
+
+    uint32_t lock = arch_lock();
+    struct thread *t = self();
+    uint32_t id = t && t->process_id ? t->id : 0;
+    arch_unlock(lock);
+    return id;
+}
+
+/**
+ * @brief Perform is idle for the kernel.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_is_idle(uint32_t id)
+{
+    return arch_privileged() ? kernel_is_idle_impl(id) : CALL(IS_IDLE, id, 0, 0);
+}
+
+/**
+ * @brief Perform process service for the kernel.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_process_service(uint32_t id)
+{
+    if (!arch_privileged())
+    {
+        return CALL(SERVICE, id, 0, 0);
+    }
+
+    uint32_t lock = arch_lock();
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
+    {
+        if (threads[i].id == id && threads[i].privileged && threads[i].arena_owned)
+        {
+            arch_unlock(lock);
+            return true;
+        }
+    }
+
+    arch_unlock(lock);
+    return false;
+}
+
+/**
+ * @brief Initialize idle threads and start both processor cores.
+ * @returns None.
+ */
+void kernel_start(void)
+{
+    static const char *const idle_name[KERNEL_CORES] = {"idle0", "idle1"};
+    for (unsigned core = 0; core < KERNEL_CORES; core++)
+    {
+        memset(idle_stack[core], STACK_FILL, IDLE_STACK_SIZE);
+        init_thread(&idle[core], idle_name[core], idle_stack[core], IDLE_STACK_SIZE, idle_thread, NULL);
+        idle[core].privileged = true;
+        idle[core].ready_waiting = false;
+    }
+
+    kernel_message_text("kernel", SEVERITY_NORMAL, "Startup complete");
+
+    started = true;
+    arch_start();
+}
+
+/**
+ * @brief Thread yield.
+ * @returns None.
+ */
+void thread_yield(void)
+{
+    if (arch_privileged())
+    {
+        arch_pend_switch();
+    }
+
+    else
+    {
+        CALL(YIELD, 0, 0, 0);
+    }
+}
+
+/**
+ * @brief Thread sleep.
+ * @param ms Ms supplied by the caller.
+ * @returns None.
+ */
+void thread_sleep(uint32_t ms)
+{
+    if (arch_privileged())
+    {
+        thread_sleep_impl(ms);
+    }
+
+    else
+    {
+        CALL(SLEEP, ms, 0, 0);
+    }
+}
+
+/**
+ * @brief Perform mutex try lock for the kernel.
+ * @param m Mutex to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_mutex_try_lock(struct kernel_mutex *m)
+{
+    return arch_privileged() ? kernel_mutex_try_lock_impl(m) : CALL(MUTEX_TRY_LOCK, m, 0, 0);
+}
+
+/**
+ * @brief Perform mutex lock for the kernel.
+ * @param m Mutex to operate on.
+ * @returns None.
+ */
+void kernel_mutex_lock(struct kernel_mutex *m)
+{
+    if (arch_privileged())
+    {
+        kernel_mutex_lock_impl(m);
+    }
+
+    else
+    {
+        uintptr_t result;
+        do
+        {
+            result = CALL(MUTEX_LOCK, m, 0, 0);
+        } while (result == 0);
+    }
+}
+
+/**
+ * @brief Perform mutex lock cancelable for the kernel.
+ * @param m Mutex to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_mutex_lock_cancelable(struct kernel_mutex *m)
+{
+    if (arch_privileged())
+    {
+        return kernel_mutex_lock_cancelable_impl(m);
+    }
+
+    for (;;)
+    {
+        uintptr_t result = CALL(MUTEX_LOCK_CANCELABLE, m, 0, 0);
+        if (result)
+        {
+            return result == 1;
+        }
+    }
+}
+
+/**
+ * @brief Perform mutex unlock for the kernel.
+ * @param m Mutex to operate on.
+ * @returns None.
+ */
+void kernel_mutex_unlock(struct kernel_mutex *m)
+{
+    if (arch_privileged())
+    {
+        kernel_mutex_unlock_impl(m);
+    }
+
+    else
+    {
+        CALL(MUTEX_UNLOCK, m, 0, 0);
+    }
+}
+
+/**
+ * @brief Perform semaphore wait for the kernel.
+ * @param s Semaphore to operate on.
+ * @returns None.
+ */
+void kernel_semaphore_wait(struct kernel_semaphore *s)
+{
+    if (arch_privileged())
+    {
+        kernel_semaphore_wait_impl(s);
+    }
+
+    else
+    {
+        while (!CALL(SEMAPHORE_WAIT, s, 0, 0))
+        {
+        }
+    }
+}
+
+/**
+ * @brief Perform semaphore wait cancelable for the kernel.
+ * @param s Semaphore to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_semaphore_wait_cancelable(struct kernel_semaphore *s)
+{
+    if (arch_privileged())
+    {
+        return kernel_semaphore_wait_cancelable_impl(s);
+    }
+
+    for (;;)
+    {
+        uintptr_t result = CALL(SEMAPHORE_WAIT_CANCELABLE, s, 0, 0);
+        if (result)
+        {
+            return result == 1;
+        }
+    }
+}
+
+/**
+ * @brief Perform semaphore try wait for the kernel.
+ * @param s Semaphore to operate on.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_semaphore_try_wait(struct kernel_semaphore *s)
+{
+    return arch_privileged() ? kernel_semaphore_try_wait_impl(s) : CALL(SEMAPHORE_TRY_WAIT, s, 0, 0);
+}
+
+/**
+ * @brief Perform semaphore signal for the kernel.
+ * @param s Semaphore to operate on.
+ * @returns None.
+ */
+void kernel_semaphore_signal(struct kernel_semaphore *s)
+{
+    if (arch_privileged())
+    {
+        kernel_semaphore_signal_impl(s);
+    }
+
+    else
+    {
+        CALL(SEMAPHORE_SIGNAL, s, 0, 0);
+    }
+}
+
+/**
+ * @brief Perform free for the kernel.
+ * @param memory Memory supplied by the caller.
+ * @returns None.
+ */
+void kernel_free(void *memory)
+{
+    if (arch_privileged())
+    {
+        kernel_free_impl(memory);
+    }
+
+    else
+    {
+        CALL(FREE, memory, 0, 0);
+    }
+}
+
+/**
+ * @brief Perform malloc for the kernel.
+ * @param size Size in bytes.
+ * @returns Allocated or stored pointer, or NULL when unavailable.
+ */
+void *kernel_malloc(size_t size)
+{
+    return (void *)(arch_privileged() ? (uintptr_t)kernel_malloc_impl(size) : CALL(MALLOC, size, 0, 0));
+}
+
+/**
+ * @brief Perform heap info for the kernel.
+ * @param info Destination for a snapshot or information structure.
+ * @returns None.
+ */
+void kernel_heap_info(struct heap_info *info)
+{
+    if (arch_privileged())
+    {
+        kernel_heap_info_impl(info);
+    }
+
+    else
+    {
+        CALL(HEAP_INFO, info, 0, 0);
+    }
+}
+
+/**
+ * @brief Thread spawn.
+ * @param name Command or execution-context name.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @param stack_size Stack size in bytes.
+ * @returns Nonzero ID on success, or zero when unavailable.
+ */
+uint32_t thread_spawn(const char *name, process_entry_t entry, void *arg, size_t stack_size)
+{
+    if (arch_privileged())
+    {
+        return thread_spawn_impl(name, entry, arg, stack_size);
+    }
+
+    struct thread_spawn_args args = {name, entry, arg, stack_size};
+    return CALL(THREAD_SPAWN, &args, 0, 0);
+}
+
+/**
+ * @brief Perform service create for the kernel.
+ * @param name Command or execution-context name.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @param stack_size Stack size in bytes.
+ * @returns Nonzero ID on success, or zero when unavailable.
+ */
+uint32_t kernel_service_create(const char *name, process_entry_t entry, void *arg, size_t stack_size)
+{
+    if (!arch_privileged())
+    {
+        return 0;
+    }
+
+    uint32_t id;
+    create_process(name, entry, arg, stack_size, 0, &id, true);
+    return id;
+}
+
+/**
+ * @brief Perform create sized for process management.
+ * @param name Command or execution-context name.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @param stack_size Stack size in bytes.
+ * @returns Nonzero ID on success, or zero when unavailable.
+ */
+uint32_t process_create_sized(const char *name, process_entry_t entry, void *arg, size_t stack_size)
+{
+    return process_create_with_heap(name, entry, arg, stack_size, 0);
+}
+
+/**
+ * @brief Perform create with heap for process management.
+ * @param name Command or execution-context name.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @param stack_size Stack size in bytes.
+ * @param heap_size Heap size in bytes.
+ * @returns Nonzero ID on success, or zero when unavailable.
+ */
+uint32_t process_create_with_heap(const char *name, process_entry_t entry, void *arg, size_t stack_size, size_t heap_size)
+{
+    if (arch_privileged())
+    {
+        return process_create_impl(name, entry, arg, stack_size, heap_size);
+    }
+
+    struct process_create_args args = {name, entry, arg, stack_size, heap_size};
+    return CALL(CREATE, &args, 0, 0);
+}
+
+/**
+ * @brief Perform create for process management.
+ * @param name Command or execution-context name.
+ * @param entry Entry function.
+ * @param arg Opaque entry argument.
+ * @returns Nonzero ID on success, or zero when unavailable.
+ */
+uint32_t process_create(const char *name, process_entry_t entry, void *arg)
+{
+    return process_create_sized(name, entry, arg, KERNEL_STACK_SIZE);
+}
+
+/**
+ * @brief Perform process info for the kernel.
+ * @param info Destination for a snapshot or information structure.
+ * @param max Maximum entries to return.
+ * @returns Number of entries or items.
+ */
+unsigned kernel_process_info(process_info_t *info, unsigned max)
+{
+    if (arch_privileged())
+    {
+        return kernel_process_info_impl(info, max);
+    }
+
+    return CALL(PROCESS_INFO, info, max, 0);
+}
+
+/**
+ * @brief Perform cpu info for the kernel.
+ * @param info Destination for a snapshot or information structure.
+ * @returns None.
+ */
+void kernel_cpu_info(struct cpu_info *info)
+{
+    if (arch_privileged())
+    {
+        kernel_cpu_info_impl(info);
+    }
+
+    else
+    {
+        CALL(CPU_INFO, info, 0, 0);
+    }
+}
+
+/**
+ * @brief Perform message text for the kernel.
+ * @param category Message category.
+ * @param severity Severity of the message.
+ * @param message NUL-terminated message.
+ * @returns None.
+ */
+void kernel_message_text(const char *category, enum severity severity, const char *message)
+{
+    if (arch_privileged())
+    {
+        kernel_message_text_impl(category, severity, message);
+    }
+
+    else
+    {
+        CALL(MESSAGE_TEXT, category, severity, message);
+    }
+}
+
+/**
+ * @brief Perform messagev for the kernel.
+ * @param category Message category.
+ * @param severity Severity of the message.
+ * @param format printf-style format string.
+ * @param args Variable argument list.
+ * @returns None.
+ */
+void kernel_messagev(const char *category, enum severity severity, const char *format, va_list args)
+{
+    char text[KERNEL_MESSAGE_TEXT_SIZE];
+    int length = vsnprintf(text, sizeof text, format, args);
+    if (length < 0)
+    {
+        kernel_message_text(category, SEVERITY_ERROR, "message: formatting failed");
+        return;
+    }
+
+    kernel_message_text(category, severity, text);
+}
+
+/**
+ * @brief Perform message for the kernel.
+ * @param category Message category.
+ * @param severity Severity of the message.
+ * @param format printf-style format string.
+ * @param ... Values for the format string.
+ * @returns None.
+ */
+void kernel_message(const char *category, enum severity severity, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    kernel_messagev(category, severity, format, args);
+    va_end(args);
+}
+
+/**
+ * @brief Perform message read for the kernel.
+ * @param position Cursor, byte, or message position.
+ * @param info Destination for a snapshot or information structure.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+bool kernel_message_read(uint64_t *position, struct message_info *info)
+{
+    return arch_privileged() ? kernel_message_read_impl(position, info) : CALL(MESSAGE_READ, position, info, 0);
+}
+
+/**
+ * @brief Perform ticks for the kernel.
+ * @returns Core-zero scheduler tick count.
+ */
+uint32_t kernel_ticks(void)
+{
+    return arch_privileged() ? ticks : CALL(TICKS, 0, 0, 0);
+}
+
+/**
+ * @brief Perform load info for the kernel.
+ * @param info Destination for a snapshot or information structure.
+ * @returns None.
+ */
 void kernel_load_info(struct kernel_load *info)
 {
     if (arch_privileged())
@@ -2196,29 +3644,27 @@ void kernel_load_info(struct kernel_load *info)
     }
 }
 
-// Called from each core's timer interrupt, once every KERNEL_TICK_MS.
+/**
+ * @brief Advance core-zero time, wake sleeping threads, and request a context switch.
+ * @returns None.
+ */
 void kernel_tick(void)
 {
     bool woke = false;
     uint32_t lock = arch_lock();
     unsigned core = arch_core();
     sample_kernel_stack(core);
-    if (kernel_current[core] == &idle[core])
-    {
-        idle_ticks[core]++;
-    }
-
     // Both cores tick at the same rate, so only one of them keeps the time.
     if (core == 0)
     {
         ticks++;
         uptime_ticks++;
         uint32_t now = 0;
-        for (unsigned slot = 0; slot < KERNEL_MAX_THREADS; slot++)
+        for (unsigned slot = 0; slot < KERNEL_MAX_PROCESSES; slot++)
         {
             struct thread *t = &threads[slot];
             // Signed difference, so this still works when the tick counter wraps
-            if (t->state == THREAD_SLEEPING && (int32_t)(ticks - t->wake_tick) >= 0)
+            if (t->state == PROCESS_SLEEPING && (int32_t)(ticks - t->wake_tick) >= 0)
             {
                 if (!woke)
                 {
@@ -2242,24 +3688,20 @@ void kernel_tick(void)
     arch_pend_switch();
 }
 
-// Called from each core's context switch to choose what that core runs next.
-// By now the switch has saved the registers of the thread the core was
-// running, so that thread is released for the other core to take.
-//
-// Round robin: the first ready thread after the one that ran last, wrapping
-// around the table, skipping any thread the other core is on. The thread
-// that ran last is checked last, so it runs again only if no other thread is
-// ready. If none is ready at all, the core runs its idle thread.
+/**
+ * @brief Release the outgoing thread and choose the next ready thread on this core.
+ * @returns Incoming thread, or this core's idle thread.
+ */
 struct thread *kernel_pick_next(void)
 {
-    uint32_t lock = arch_lock();
-    unsigned core = arch_core();
+    uint32_t lock = arch_lock(); // Lock.
+    unsigned core = arch_core(); // Current or last core, or -1 when not yet run.
     sample_kernel_stack(core);
-    uint32_t now = arch_micros();
-    struct thread *next = &idle[core];
-    char overflow_name[KERNEL_PROCESS_NAME_SIZE];
-    uint32_t overflow_id = 0;
-    bool woke = false;
+    uint32_t now = arch_micros(); // Now.
+    struct thread *next = &idle[core]; // Next.
+    char overflow_name[KERNEL_PROCESS_NAME_SIZE]; // Overflow name.
+    uint32_t overflow_id = 0; // Overflow id.
+    bool woke = false; // Woke.
 
     if (kernel_current[core] != NULL)
     {
@@ -2269,31 +3711,31 @@ struct thread *kernel_pick_next(void)
         outgoing->cpu_us += elapsed;
         outgoing->cpu_us_core[core] += elapsed;
         outgoing->on_core = false;
-        if (outgoing != &idle[core] && outgoing->state == THREAD_READY)
+        if (outgoing != &idle[core] && outgoing->state == PROCESS_READY)
         {
             ready(outgoing, now);
         }
 
-        if (outgoing->state == THREAD_EXITING)
+        if (outgoing->state == PROCESS_EXITING)
         {
-            outgoing->state = THREAD_UNUSED;
+            outgoing->state = PROCESS_UNUSED;
             release_process_mutexes(outgoing);
         }
 
-        if (outgoing->state != THREAD_UNUSED && outgoing != &idle[core] && stack_overflowed(outgoing))
+        if (outgoing->state != PROCESS_UNUSED && outgoing != &idle[core] && stack_overflowed(outgoing))
         {
             copy_process_name(overflow_name, outgoing->name);
             overflow_id = outgoing->id;
-            outgoing->state = THREAD_UNUSED;
+            outgoing->state = PROCESS_UNUSED;
             outgoing->ready_waiting = false;
             woke = release_process_mutexes(outgoing);
         }
     }
 
-    for (unsigned i = 1; i <= KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 1; i <= KERNEL_MAX_PROCESSES; i++)
     {
-        unsigned slot = (last_slot + i) % KERNEL_MAX_THREADS;
-        if (threads[slot].state == THREAD_READY && !threads[slot].on_core)
+        unsigned slot = (last_slot + i) % KERNEL_MAX_PROCESSES;
+        if (threads[slot].state == PROCESS_READY && !threads[slot].on_core)
         {
             last_slot = slot;
             next = &threads[slot];
@@ -2331,83 +3773,35 @@ struct thread *kernel_pick_next(void)
     return next;
 }
 
-static const char *fault_reason(const struct thread *t, uint32_t cfsr, uint32_t address, unsigned kind)
-{
-    if (cfsr & FAULT_CFSR_DIVBYZERO)
-    {
-        return "Divide by Zero";
-    }
-
-    if ((cfsr & FAULT_CFSR_STKOF) ||
-        ((kind == 1 || kind == 3) && (cfsr & (FAULT_CFSR_MUNSTKERR | FAULT_CFSR_MSTKERR))))
-    {
-        return "Stack Overflow";
-    }
-
-    if ((kind == 1 || kind == 3) && (cfsr & FAULT_CFSR_MMARVALID) && t->arena &&
-        (uint32_t)(address - (uint32_t)(uintptr_t)t->arena) < KERNEL_ARENA_GUARD)
-    {
-        return "Stack Overflow";
-    }
-
-    if ((kind == 1 || kind == 3) && (cfsr & (FAULT_CFSR_IACCVIOL | FAULT_CFSR_DACCVIOL)))
-    {
-        return "Segmentation Fault";
-    }
-
-    return NULL;
-}
-
-static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason)
-{
-    char message[160];
-    if (kind)
-    {
-        const char *fault = kind == 1 ? "MemManage" : kind == 2 ? "UsageFault"
-                                                                : "HardFault";
-        snprintf(message, sizeof message, "%s (pid %lu): %s CFSR=%08lx PC=%08lx addr=%08lx%s%s",
-                 name, (unsigned long)id, fault, (unsigned long)cfsr, (unsigned long)pc, (unsigned long)address,
-                 reason ? "; " : "", reason ? reason : "");
-    }
-
-    else
-    {
-        snprintf(message, sizeof message, "%s (pid %lu): memory protection fault%s%s",
-                 name, (unsigned long)id, reason ? "; " : "", reason ? reason : "");
-    }
-
-    kernel_message_text_impl("process", SEVERITY_ERROR, message);
-    size_t length = strlen(message);
-    if (length + 1 < sizeof message)
-    {
-        message[length++] = '\n';
-        message[length] = '\0';
-    }
-
-    console_queue(message, length);
-}
-
+/**
+ * @brief Classify, log, and terminate a process fault without stopping the kernel.
+ * @param cfsr Configurable Fault Status Register value.
+ * @param address Fault address when available.
+ * @param pc Faulting program counter.
+ * @param kind Fault category.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool kernel_process_fault_details(uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind)
 {
-    uint32_t lock = arch_lock();
-    struct thread *t = self();
+    uint32_t lock = arch_lock(); // Lock.
+    struct thread *t = self(); // T.
     if (!t || t->privileged || !t->arena)
     {
         arch_unlock(lock);
         return false;
     }
 
-    char name_storage[KERNEL_PROCESS_NAME_SIZE];
+    char name_storage[KERNEL_PROCESS_NAME_SIZE]; // NUL-terminated copy of the scheduler name.
     copy_process_name(name_storage, t->name);
-    uint32_t id = t->id;
-    const char *reason = fault_reason(t, cfsr, address, kind);
+    uint32_t id = t->id; // Unique identifier for this object or scheduler entry.
+    const char *reason = fault_reason(t, cfsr, address, kind); // Reason.
     arch_unlock(lock);
     report_process_fault(name_storage, id, cfsr, address, pc, kind, reason);
 
     lock = arch_lock();
-    t->state = THREAD_UNUSED;
+    t->state = PROCESS_UNUSED;
     t->ready_waiting = false;
-    bool woke = release_process_mutexes(t);
+    bool woke = release_process_mutexes(t); // Woke.
     arch_unlock(lock);
     if (woke)
     {
@@ -2418,16 +3812,28 @@ bool kernel_process_fault_details(uint32_t cfsr, uint32_t address, uint32_t pc, 
     return true;
 }
 
+/**
+ * @brief Terminate a process after an explicit kernel-detected fault.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool kernel_process_fault(void)
 {
     return kernel_process_fault_details(0, 0, 0, 0);
 }
 
+/**
+ * @brief Perform started for the kernel.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool kernel_started(void)
 {
     return arch_privileged() ? started : CALL(STARTED, 0, 0, 0);
 }
 
+/**
+ * @brief Perform storage for process management.
+ * @returns Allocated or stored pointer, or NULL when unavailable.
+ */
 void *process_storage(void)
 {
     if (!arch_privileged())
@@ -2435,14 +3841,19 @@ void *process_storage(void)
         return (void *)CALL(STORAGE_GET, 0, 0, 0);
     }
 
-    uint32_t lock = arch_lock();
-    struct thread *t = self();
-    struct thread *owner = process_owner(t);
-    void *storage = owner ? owner->storage : NULL;
+    uint32_t lock = arch_lock(); // Lock.
+    struct thread *t = self(); // T.
+    struct thread *owner = process_owner(t); // Owning thread or process identifier.
+    void *storage = owner ? owner->storage : NULL; // Process-owned state retained across repeated invocations.
     arch_unlock(lock);
-    return storage;
+    return storage; // Process-owned state retained across repeated invocations.
 }
 
+/**
+ * @brief Perform set storage for process management.
+ * @param storage Storage supplied by the caller.
+ * @returns None.
+ */
 void process_set_storage(void *storage)
 {
     if (!arch_privileged())
@@ -2451,9 +3862,9 @@ void process_set_storage(void *storage)
         return;
     }
 
-    uint32_t lock = arch_lock();
-    struct thread *t = self();
-    struct thread *owner = process_owner(t);
+    uint32_t lock = arch_lock(); // Lock.
+    struct thread *t = self(); // T.
+    struct thread *owner = process_owner(t); // Owning thread or process identifier.
     if (owner)
     {
         owner->storage = storage;
@@ -2462,264 +3873,50 @@ void process_set_storage(void *storage)
     arch_unlock(lock);
 }
 
-static bool shared_key_valid(const char *key)
-{
-    if (!key || !key[0])
-    {
-        return false;
-    }
-
-    for (size_t i = 0; i < SHARED_KEY_SIZE; i++)
-    {
-        unsigned char character = (unsigned char)key[i];
-        if (!character)
-        {
-            return true;
-        }
-
-        if (character < 0x20 || character > 0x7e)
-        {
-            return false;
-        }
-    }
-
-    return false;
-}
-
-static size_t shared_entry_size(const struct shared_memory_value *entry)
-{
-    return SHARED_VALUE_HEADER_SIZE + entry->max_len;
-}
-
-static struct shared_memory_value *shared_entry_at(size_t offset)
-{
-    return (struct shared_memory_value *)(shared_pool + offset);
-}
-
-static struct shared_memory_value *shared_find(const char *key)
-{
-    size_t offset = 0;
-    while (offset < shared_pool_used)
-    {
-        struct shared_memory_value *entry = shared_entry_at(offset);
-        if (strcmp(entry->key, key) == 0)
-        {
-            return entry;
-        }
-
-        offset += shared_entry_size(entry);
-    }
-
-    return NULL;
-}
-
-static struct shared_memory_value *shared_at_index(uint32_t index)
-{
-    size_t offset = 0;
-    for (uint32_t i = 0; offset < shared_pool_used; i++)
-    {
-        struct shared_memory_value *entry = shared_entry_at(offset);
-        if (i == index)
-        {
-            return entry;
-        }
-
-        offset += shared_entry_size(entry);
-    }
-
-    return NULL;
-}
-
-static enum shared_status shared_register_impl(const char *key, enum shared_type type, size_t max_len)
-{
-    if (!shared_key_valid(key) || type < SHARED_TYPE_BOOL || type > SHARED_TYPE_BYTES)
-    {
-        return SHARED_INVALID;
-    }
-
-    size_t fixed = shared_type_size(type);
-    if (fixed)
-    {
-        if (max_len && max_len != fixed)
-        {
-            return SHARED_TYPE_MISMATCH;
-        }
-
-        max_len = fixed;
-    }
-
-    else if (!max_len || max_len > SHARED_VALUE_MAX_SIZE)
-    {
-        return SHARED_TOO_LARGE;
-    }
-
-    uint32_t lock = arch_lock();
-    struct shared_memory_value *entry = shared_find(key);
-    if (entry)
-    {
-        enum shared_status status = entry->type == type && entry->max_len == max_len ? SHARED_OK : SHARED_EXISTS;
-        arch_unlock(lock);
-        return status;
-    }
-
-    size_t size = SHARED_VALUE_HEADER_SIZE + max_len;
-    if (size > sizeof shared_pool - shared_pool_used || shared_pool_count > UINT8_MAX)
-    {
-        arch_unlock(lock);
-        return SHARED_FULL;
-    }
-
-    entry = shared_entry_at(shared_pool_used);
-    memset(entry, 0, size);
-    size_t length = strlen(key);
-    memcpy(entry->key, key, length + 1);
-    entry->type = (uint8_t)type;
-    entry->max_len = (uint16_t)max_len;
-    entry->index = (uint8_t)shared_pool_count;
-    shared_pool_used += size;
-    shared_pool_count++;
-    arch_unlock(lock);
-    return SHARED_OK;
-}
-
+/**
+ * @brief Result codes for shared-value operations.
+ */
 enum shared_status shared_register_result(const char *key, enum shared_type type, size_t max_len)
 {
     return arch_privileged() ? shared_register_impl(key, type, max_len) : CALL(SHARED_REGISTER, key, type, max_len);
 }
 
-static enum shared_status shared_publish_impl(const char *key, const void *value, size_t len)
-{
-    if (!shared_key_valid(key) || (len && !value))
-    {
-        return SHARED_INVALID;
-    }
-
-    if (len > SHARED_VALUE_MAX_SIZE)
-    {
-        return SHARED_TOO_LARGE;
-    }
-
-    uint32_t lock = arch_lock();
-    struct shared_memory_value *entry = shared_find(key);
-    if (!entry)
-    {
-        arch_unlock(lock);
-        return SHARED_NOT_FOUND;
-    }
-
-    size_t fixed = shared_type_size((enum shared_type)entry->type);
-    if ((fixed && len != fixed) || (!fixed && len > entry->max_len))
-    {
-        arch_unlock(lock);
-        return fixed ? SHARED_TYPE_MISMATCH : SHARED_TOO_LARGE;
-    }
-
-    if (len)
-    {
-        memcpy(entry->value, value, len);
-    }
-
-    entry->len = (uint16_t)len;
-    entry->timestamp = uptime_ticks * KERNEL_TICK_MS * 1000;
-    if (entry->count < UINT32_MAX)
-    {
-        entry->count++;
-    }
-
-    arch_unlock(lock);
-    return SHARED_OK;
-}
-
+/**
+ * @brief Result codes for shared-value operations.
+ */
 enum shared_status shared_publish_result(const char *key, const void *value, size_t len)
 {
     return arch_privileged() ? shared_publish_impl(key, value, len) : CALL(SHARED_PUBLISH, key, value, len);
 }
 
-static enum shared_status shared_copy(const struct shared_memory_value *entry, struct shared_memory_value *out, size_t capacity)
-{
-    if (!entry)
-    {
-        return SHARED_NOT_FOUND;
-    }
-
-    if (!out)
-    {
-        return SHARED_INVALID;
-    }
-
-    if (capacity < SHARED_VALUE_HEADER_SIZE)
-    {
-        return SHARED_TOO_SMALL;
-    }
-
-    memcpy(out, entry, SHARED_VALUE_HEADER_SIZE);
-    if (capacity - SHARED_VALUE_HEADER_SIZE < entry->len)
-    {
-        return SHARED_TOO_SMALL;
-    }
-
-    if (entry->len)
-    {
-        memcpy(out->value, entry->value, entry->len);
-    }
-
-    return SHARED_OK;
-}
-
-static enum shared_status shared_read_impl(const char *key, struct shared_memory_value *out, size_t capacity)
-{
-    if (!shared_key_valid(key))
-    {
-        return SHARED_INVALID;
-    }
-
-    uint32_t lock = arch_lock();
-    enum shared_status status = shared_copy(shared_find(key), out, capacity);
-    arch_unlock(lock);
-    return status;
-}
-
+/**
+ * @brief Result codes for shared-value operations.
+ */
 enum shared_status shared_read_result(const char *key, struct shared_memory_value *out, size_t capacity)
 {
     return arch_privileged() ? shared_read_impl(key, out, capacity) : CALL(SHARED_READ, key, out, capacity);
 }
 
-static enum shared_status shared_snapshot_impl(uint32_t index, struct shared_memory_value *out, size_t capacity)
-{
-    uint32_t lock = arch_lock();
-    enum shared_status status = shared_copy(shared_at_index(index), out, capacity);
-    arch_unlock(lock);
-    return status;
-}
-
+/**
+ * @brief Result codes for shared-value operations.
+ */
 enum shared_status shared_snapshot_result(uint32_t index, struct shared_memory_value *out, size_t capacity)
 {
     return arch_privileged() ? shared_snapshot_impl(index, out, capacity) : CALL(SHARED_SNAPSHOT, index, out, capacity);
 }
 
-static enum shared_status shared_info_impl(struct shared_pool_info *info)
-{
-    if (!info)
-    {
-        return SHARED_INVALID;
-    }
-
-    uint32_t lock = arch_lock();
-    *info = (struct shared_pool_info){
-        .capacity = SHARED_POOL_SIZE,
-        .used = shared_pool_used,
-        .count = shared_pool_count,
-        .now_us = uptime_ticks * KERNEL_TICK_MS * 1000,
-    };
-    arch_unlock(lock);
-    return SHARED_OK;
-}
-
+/**
+ * @brief Result codes for shared-value operations.
+ */
 enum shared_status shared_info_result(struct shared_pool_info *info)
 {
     return arch_privileged() ? shared_info_impl(info) : CALL(SHARED_INFO, info, 0, 0);
 }
 
+/**
+ * @brief Handle count for the packed shared-value pool.
+ * @returns Number of entries or items.
+ */
 uint32_t shared_count(void)
 {
     if (!arch_privileged())
@@ -2727,12 +3924,17 @@ uint32_t shared_count(void)
         return CALL(SHARED_COUNT, 0, 0, 0);
     }
 
-    uint32_t lock = arch_lock();
-    uint32_t count = shared_pool_count;
+    uint32_t lock = arch_lock(); // Lock.
+    uint32_t count = shared_pool_count; // Successful publications, or number of entries according to context.
     arch_unlock(lock);
-    return count;
+    return count; // Successful publications, or number of entries according to context.
 }
 
+/**
+ * @brief Perform shared memory for the kernel.
+ * @param size Size in bytes.
+ * @returns Result of the operation.
+ */
 void *kernel_shared_memory(size_t *size)
 {
     if (!size)
@@ -2749,6 +3951,11 @@ void *kernel_shared_memory(size_t *size)
     return shared_memory + KERNEL_SHARED_RESERVED_SIZE;
 }
 
+/**
+ * @brief Perform shared region for the kernel.
+ * @param size Size in bytes.
+ * @returns Result of the operation.
+ */
 void *kernel_shared_region(size_t *size)
 {
     if (size)
@@ -2756,29 +3963,14 @@ void *kernel_shared_region(size_t *size)
         *size = sizeof shared_memory;
     }
 
-    return shared_memory;
+    return shared_memory; // Fixed RAM exposed to all processes and the console registry.
 }
 
-static size_t console_queue(const char *text, size_t size)
-{
-    size_t queued = 0;
-    uint32_t lock = arch_lock();
-    while (queued < size)
-    {
-        size_t next = (console_tail + 1) % sizeof console_output;
-        if (next == console_head)
-        {
-            break;
-        }
-
-        console_output[console_tail] = text[queued++];
-        console_tail = next;
-    }
-
-    arch_unlock(lock);
-    return queued;
-}
-
+/**
+ * @brief Perform console write for the kernel.
+ * @param text NUL-terminated text.
+ * @returns None.
+ */
 void kernel_console_write(const char *text)
 {
     if (!text)
@@ -2792,7 +3984,7 @@ void kernel_console_write(const char *text)
         return;
     }
 
-    size_t length = length_up_to(text, 512);
+    size_t length = length_up_to(text, 512); // Number of bytes in the editable command line.
     while (length)
     {
         size_t queued = CALL(CONSOLE_WRITE, text, length, 0);
@@ -2812,30 +4004,10 @@ void kernel_console_write(const char *text)
     }
 }
 
-// Keep the buffer off unprivileged stacks; do not let the compiler hoist it into the check.
-static __attribute__((noinline)) void kernel_console_drain_impl(void)
-{
-    char output[256];
-    for (unsigned pass = 0; pass < sizeof console_output / sizeof output; pass++)
-    {
-        uint32_t lock = arch_lock();
-        size_t length = 0;
-        while (console_head != console_tail && length < sizeof output)
-        {
-            output[length++] = console_output[console_head];
-            console_head = (console_head + 1) % sizeof console_output;
-        }
-
-        arch_unlock(lock);
-        if (!length)
-        {
-            return;
-        }
-
-        fwrite(output, 1, length, stdout);
-    }
-}
-
+/**
+ * @brief Perform console drain for the kernel.
+ * @returns None.
+ */
 void kernel_console_drain(void)
 {
     if (arch_privileged())
@@ -2844,6 +4016,10 @@ void kernel_console_drain(void)
     }
 }
 
+/**
+ * @brief Perform usbboot for the kernel.
+ * @returns None.
+ */
 void kernel_usbboot(void)
 {
     if (arch_privileged())
@@ -2859,263 +4035,11 @@ void kernel_usbboot(void)
     panic("usbboot returned");
 }
 
-// Called in SVC handler mode. Blocking operations make a single attempt and
-// return to Thread mode; the caller retries after PendSV has switched away.
-static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr_t b, uintptr_t c)
-{
-    struct thread *caller = self();
-    switch (number)
-    {
-    case KERNEL_SYSCALL_CREATE:
-        if (a && process_writable(caller, a, sizeof(struct process_create_args)))
-        {
-            const struct process_create_args *args = (const struct process_create_args *)a;
-            if (process_string(caller, args->name, KERNEL_PROCESS_NAME_SIZE, false) &&
-                arch_flash_contains((uintptr_t)args->entry, 1) &&
-                (!args->arg || arch_flash_contains((uintptr_t)args->arg, 1) ||
-                 range_contains((uintptr_t)shared_memory, sizeof shared_memory, (uintptr_t)args->arg, 1)))
-            {
-                return process_create_impl(args->name, args->entry, args->arg, args->stack_size, args->heap_size);
-            }
-        }
-
-        break;
-    case KERNEL_SYSCALL_EXIT:
-        process_exit_impl();
-        break;
-    case KERNEL_SYSCALL_KILL:
-        return process_kill_impl(a);
-    case KERNEL_SYSCALL_CANCEL:
-        return process_cancel_impl(a);
-    case KERNEL_SYSCALL_CANCELLED:
-        return process_cancelled_impl();
-    case KERNEL_SYSCALL_CANCEL_REQUESTED:
-        return process_cancel_requested_impl(a);
-    case KERNEL_SYSCALL_EXISTS:
-        return process_exists_impl(a);
-    case KERNEL_SYSCALL_CURRENT_ID:
-        return process_current_id_impl();
-    case KERNEL_SYSCALL_THREAD_CURRENT_ID:
-        return caller && caller->process_id ? caller->id : 0;
-    case KERNEL_SYSCALL_THREAD_SPAWN:
-        if (a && process_writable(caller, a, sizeof(struct thread_spawn_args)))
-        {
-            const struct thread_spawn_args *args = (const struct thread_spawn_args *)a;
-            if (process_string(caller, args->name, KERNEL_PROCESS_NAME_SIZE, false) &&
-                arch_flash_contains((uintptr_t)args->entry, 1) &&
-                (!args->arg || process_readable(caller, (uintptr_t)args->arg, 1)))
-            {
-                return thread_spawn_impl(args->name, args->entry, args->arg, args->stack_size);
-            }
-        }
-
-        return 0;
-    case KERNEL_SYSCALL_IS_IDLE:
-        return kernel_is_idle_impl(a);
-    case KERNEL_SYSCALL_SERVICE:
-        return kernel_process_service(a);
-    case KERNEL_SYSCALL_YIELD:
-        arch_pend_switch();
-        break;
-    case KERNEL_SYSCALL_SLEEP:
-        thread_sleep_impl(a);
-        break;
-    case KERNEL_SYSCALL_MUTEX_LOCK:
-        if (!a || !process_writable(caller, a, sizeof(struct kernel_mutex)))
-        {
-            return 2;
-        }
-
-        return syscall_mutex_lock((struct kernel_mutex *)a, false);
-    case KERNEL_SYSCALL_MUTEX_TRY_LOCK:
-        return a && process_writable(caller, a, sizeof(struct kernel_mutex)) &&
-               kernel_mutex_try_lock_impl((struct kernel_mutex *)a);
-    case KERNEL_SYSCALL_MUTEX_LOCK_CANCELABLE:
-        if (!a || !process_writable(caller, a, sizeof(struct kernel_mutex)))
-        {
-            return 2;
-        }
-
-        if (syscall_mutex_lock((struct kernel_mutex *)a, true))
-        {
-            return ((struct kernel_mutex *)a)->owner == self() ? 1 : 2;
-        }
-
-        return 0;
-    case KERNEL_SYSCALL_MUTEX_UNLOCK:
-        if (a && process_writable(caller, a, sizeof(struct kernel_mutex)))
-        {
-            kernel_mutex_unlock_impl((struct kernel_mutex *)a);
-        }
-
-        break;
-    case KERNEL_SYSCALL_SEMAPHORE_WAIT:
-    case KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE:
-        if (a && process_writable(caller, a, sizeof(struct kernel_semaphore)))
-        {
-            return syscall_semaphore_wait((struct kernel_semaphore *)a, number == KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE);
-        }
-
-        return 2;
-    case KERNEL_SYSCALL_SEMAPHORE_TRY_WAIT:
-        return a && process_writable(caller, a, sizeof(struct kernel_semaphore)) &&
-               kernel_semaphore_try_wait_impl((struct kernel_semaphore *)a);
-    case KERNEL_SYSCALL_SEMAPHORE_SIGNAL:
-        if (a && process_writable(caller, a, sizeof(struct kernel_semaphore)))
-        {
-            kernel_semaphore_signal_impl((struct kernel_semaphore *)a);
-        }
-
-        break;
-    case KERNEL_SYSCALL_PROCESS_INFO:
-        if (a)
-        {
-            if (b > KERNEL_MAX_PROCESS_INFO)
-            {
-                b = KERNEL_MAX_PROCESS_INFO;
-            }
-
-            if (process_writable(caller, a, b * sizeof(process_info_t)))
-            {
-                return kernel_process_info_impl((process_info_t *)a, b);
-            }
-        }
-
-        break;
-    case KERNEL_SYSCALL_MALLOC:
-        return (uintptr_t)kernel_malloc_impl(a);
-    case KERNEL_SYSCALL_FREE:
-        kernel_free_impl((void *)a);
-        break;
-    case KERNEL_SYSCALL_HEAP_INFO:
-        if (a && process_writable(caller, a, sizeof(struct heap_info)))
-        {
-            kernel_heap_info_impl((struct heap_info *)a);
-        }
-
-        break;
-    case KERNEL_SYSCALL_CPU_INFO:
-        if (a && process_writable(caller, a, sizeof(struct cpu_info)))
-        {
-            kernel_cpu_info_impl((struct cpu_info *)a);
-        }
-
-        break;
-    case KERNEL_SYSCALL_MESSAGE_TEXT:
-        if (a && c && process_string(caller, (const char *)a, KERNEL_MESSAGE_CATEGORY_SIZE, false) &&
-            process_string(caller, (const char *)c, KERNEL_MESSAGE_TEXT_SIZE, false))
-        {
-            kernel_message_text_impl((const char *)a, (enum severity)b, (const char *)c);
-        }
-
-        break;
-    case KERNEL_SYSCALL_MESSAGE_READ:
-        if (a && b && process_writable(caller, a, sizeof(uint64_t)) &&
-            process_writable(caller, b, sizeof(struct message_info)))
-        {
-            return kernel_message_read_impl((uint64_t *)a, (struct message_info *)b);
-        }
-
-        break;
-    case KERNEL_SYSCALL_TICKS:
-        return ticks;
-    case KERNEL_SYSCALL_IDLE_TICKS:
-        return a < KERNEL_CORES ? idle_ticks[a] : 0;
-    case KERNEL_SYSCALL_LOAD_INFO:
-        if (a && process_writable(caller, a, sizeof(struct kernel_load)))
-        {
-            kernel_load_info_impl((struct kernel_load *)a);
-        }
-
-        break;
-    case KERNEL_SYSCALL_STARTED:
-        return started;
-    case KERNEL_SYSCALL_SHARED_MEMORY:
-        if (a && !process_writable(caller, a, sizeof(size_t)))
-        {
-            break;
-        }
-
-        if (a)
-        {
-            *(size_t *)a = sizeof shared_memory - KERNEL_SHARED_RESERVED_SIZE;
-        }
-
-        return (uintptr_t)(shared_memory + KERNEL_SHARED_RESERVED_SIZE);
-    case KERNEL_SYSCALL_SHARED_REGISTER:
-        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false))
-        {
-            return shared_register_impl((const char *)a, (enum shared_type)b, c);
-        }
-
-        return SHARED_INVALID;
-    case KERNEL_SYSCALL_SHARED_PUBLISH:
-        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false) &&
-            (!c || (b && c <= SHARED_VALUE_MAX_SIZE && process_readable(caller, b, c))))
-        {
-            return shared_publish_impl((const char *)a, (const void *)b, c);
-        }
-
-        return c > SHARED_VALUE_MAX_SIZE ? SHARED_TOO_LARGE : SHARED_INVALID;
-    case KERNEL_SYSCALL_SHARED_READ:
-        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false) &&
-            b && c >= SHARED_VALUE_HEADER_SIZE &&
-            process_writable(caller, b, c > SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE ? SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE : c))
-        {
-            return shared_read_impl((const char *)a, (struct shared_memory_value *)b, c);
-        }
-
-        return b && c < SHARED_VALUE_HEADER_SIZE ? SHARED_TOO_SMALL : SHARED_INVALID;
-    case KERNEL_SYSCALL_SHARED_SNAPSHOT:
-        if (b && c >= SHARED_VALUE_HEADER_SIZE &&
-            process_writable(caller, b, c > SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE ? SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE : c))
-        {
-            return shared_snapshot_impl((uint32_t)a, (struct shared_memory_value *)b, c);
-        }
-
-        return b && c < SHARED_VALUE_HEADER_SIZE ? SHARED_TOO_SMALL : SHARED_INVALID;
-    case KERNEL_SYSCALL_SHARED_COUNT:
-        return shared_count();
-    case KERNEL_SYSCALL_SHARED_INFO:
-        if (a && process_writable(caller, a, sizeof(struct shared_pool_info)))
-        {
-            return shared_info_impl((struct shared_pool_info *)a);
-        }
-
-        return SHARED_INVALID;
-    case KERNEL_SYSCALL_STORAGE_GET:
-        return (uintptr_t)(process_owner(caller) ? process_owner(caller)->storage : NULL);
-    case KERNEL_SYSCALL_STORAGE_SET:
-        if (process_owner(caller) && (!a || process_writable(caller, a, 1)))
-        {
-            process_owner(caller)->storage = (void *)a;
-        }
-
-        break;
-    case KERNEL_SYSCALL_CONSOLE_WRITE:
-        if (a && b && b <= 512 && process_string(caller, (const char *)a, b, false))
-        {
-            return console_queue((const char *)a, b);
-        }
-
-        kernel_message_text_impl("console", SEVERITY_ERROR, "invalid process output buffer");
-        if (caller && !caller->privileged)
-        {
-            kernel_process_fault();
-        }
-
-        return CONSOLE_INVALID;
-    case KERNEL_SYSCALL_USBBOOT:
-        arch_usbboot();
-        break;
-    default:
-        kernel_message_text_impl("syscall", SEVERITY_WARNING, "unknown syscall");
-        break;
-    }
-
-    return 0;
-}
-
+/**
+ * @brief Dispatch a system call from the interrupted register frame.
+ * @param frame Frame supplied by the caller.
+ * @returns None.
+ */
 void kernel_svcall(uintptr_t *frame)
 {
     frame[0] = kernel_syscall(frame[0], frame[1], frame[2], frame[3]);

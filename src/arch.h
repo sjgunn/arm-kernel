@@ -3,25 +3,25 @@
 // from C and assembly.
 
 #ifndef ARCH_H
-#define ARCH_H
+#define ARCH_H // Include guard.
 
 // Where the context switch finds the two fields it needs in struct thread.
 // kernel.c checks these against the real struct layout at compile time.
 #ifndef ARCH_THREAD_SP_OFFSET
-#define ARCH_THREAD_SP_OFFSET 0
+#define ARCH_THREAD_SP_OFFSET 0 // Arch thread sp offset.
 #endif
 #ifndef ARCH_THREAD_STACK_LIMIT_OFFSET
-#define ARCH_THREAD_STACK_LIMIT_OFFSET 4
+#define ARCH_THREAD_STACK_LIMIT_OFFSET 4 // Arch thread stack limit offset.
 #endif
 #ifndef ARCH_THREAD_STATE_OFFSET
 #if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
-#define ARCH_THREAD_STATE_OFFSET 24
+#define ARCH_THREAD_STATE_OFFSET 24 // Arch thread state offset.
 #else
-#define ARCH_THREAD_STATE_OFFSET 12
+#define ARCH_THREAD_STATE_OFFSET 12 // Arch thread state offset.
 #endif
 #endif
-#define ARCH_PROCESS_UNUSED 0
-#define ARCH_PROCESS_EXITING 4
+#define ARCH_PROCESS_UNUSED 0 // Arch process unused.
+#define ARCH_PROCESS_EXITING 4 // Arch process exiting.
 
 #ifndef __ASSEMBLER__
 
@@ -32,131 +32,265 @@
 struct thread;
 struct cpu_info;
 
+/**
+ * @brief Kernel syscall data and state.
+ */
 enum kernel_syscall
 {
-    KERNEL_SYSCALL_CREATE,
-    KERNEL_SYSCALL_EXIT,
-    KERNEL_SYSCALL_KILL,
-    KERNEL_SYSCALL_CANCEL,
-    KERNEL_SYSCALL_CANCELLED,
-    KERNEL_SYSCALL_CANCEL_REQUESTED,
-    KERNEL_SYSCALL_EXISTS,
-    KERNEL_SYSCALL_CURRENT_ID,
-    KERNEL_SYSCALL_IS_IDLE,
-    KERNEL_SYSCALL_YIELD,
-    KERNEL_SYSCALL_SLEEP,
-    KERNEL_SYSCALL_MUTEX_LOCK,
-    KERNEL_SYSCALL_MUTEX_LOCK_CANCELABLE,
-    KERNEL_SYSCALL_MUTEX_UNLOCK,
-    KERNEL_SYSCALL_SEMAPHORE_WAIT,
-    KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE,
-    KERNEL_SYSCALL_SEMAPHORE_TRY_WAIT,
-    KERNEL_SYSCALL_SEMAPHORE_SIGNAL,
-    KERNEL_SYSCALL_PROCESS_INFO,
-    KERNEL_SYSCALL_MALLOC,
-    KERNEL_SYSCALL_FREE,
-    KERNEL_SYSCALL_HEAP_INFO,
-    KERNEL_SYSCALL_CPU_INFO,
-    KERNEL_SYSCALL_MESSAGE_TEXT,
-    KERNEL_SYSCALL_MESSAGE_READ,
-    KERNEL_SYSCALL_TICKS,
-    KERNEL_SYSCALL_IDLE_TICKS,
-    KERNEL_SYSCALL_LOAD_INFO,
-    KERNEL_SYSCALL_STARTED,
-    KERNEL_SYSCALL_SHARED_MEMORY,
-    KERNEL_SYSCALL_CONSOLE_WRITE,
-    KERNEL_SYSCALL_USBBOOT,
-    KERNEL_SYSCALL_MUTEX_TRY_LOCK,
-    KERNEL_SYSCALL_SERVICE,
-    KERNEL_SYSCALL_SHARED_REGISTER,
-    KERNEL_SYSCALL_SHARED_PUBLISH,
-    KERNEL_SYSCALL_SHARED_READ,
-    KERNEL_SYSCALL_SHARED_SNAPSHOT,
-    KERNEL_SYSCALL_SHARED_COUNT,
-    KERNEL_SYSCALL_SHARED_INFO,
-    KERNEL_SYSCALL_STORAGE_GET,
-    KERNEL_SYSCALL_STORAGE_SET,
-    KERNEL_SYSCALL_THREAD_CURRENT_ID,
-    KERNEL_SYSCALL_THREAD_SPAWN,
+    KERNEL_SYSCALL_CREATE, // System call for create.
+    KERNEL_SYSCALL_EXIT, // System call for exit.
+    KERNEL_SYSCALL_KILL, // System call for kill.
+    KERNEL_SYSCALL_CANCEL, // System call for cancel.
+    KERNEL_SYSCALL_CANCELLED, // System call for cancelled.
+    KERNEL_SYSCALL_CANCEL_REQUESTED, // System call for cancel requested.
+    KERNEL_SYSCALL_EXISTS, // System call for exists.
+    KERNEL_SYSCALL_CURRENT_ID, // System call for current id.
+    KERNEL_SYSCALL_IS_IDLE, // System call for is idle.
+    KERNEL_SYSCALL_YIELD, // System call for yield.
+    KERNEL_SYSCALL_SLEEP, // System call for sleep.
+    KERNEL_SYSCALL_MUTEX_LOCK, // System call for mutex lock.
+    KERNEL_SYSCALL_MUTEX_LOCK_CANCELABLE, // System call for mutex lock cancelable.
+    KERNEL_SYSCALL_MUTEX_UNLOCK, // System call for mutex unlock.
+    KERNEL_SYSCALL_SEMAPHORE_WAIT, // System call for semaphore wait.
+    KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE, // System call for semaphore wait cancelable.
+    KERNEL_SYSCALL_SEMAPHORE_TRY_WAIT, // System call for semaphore try wait.
+    KERNEL_SYSCALL_SEMAPHORE_SIGNAL, // System call for semaphore signal.
+    KERNEL_SYSCALL_PROCESS_INFO, // System call for process info.
+    KERNEL_SYSCALL_MALLOC, // System call for malloc.
+    KERNEL_SYSCALL_FREE, // System call for free.
+    KERNEL_SYSCALL_HEAP_INFO, // System call for heap info.
+    KERNEL_SYSCALL_CPU_INFO, // System call for cpu info.
+    KERNEL_SYSCALL_MESSAGE_TEXT, // System call for message text.
+    KERNEL_SYSCALL_MESSAGE_READ, // System call for message read.
+    KERNEL_SYSCALL_TICKS, // System call for ticks.
+    KERNEL_SYSCALL_LOAD_INFO, // System call for load info.
+    KERNEL_SYSCALL_STARTED, // System call for started.
+    KERNEL_SYSCALL_SHARED_MEMORY, // System call for shared memory.
+    KERNEL_SYSCALL_CONSOLE_WRITE, // System call for console write.
+    KERNEL_SYSCALL_USBBOOT, // System call for usbboot.
+    KERNEL_SYSCALL_MUTEX_TRY_LOCK, // System call for mutex try lock.
+    KERNEL_SYSCALL_SERVICE, // System call for service.
+    KERNEL_SYSCALL_SHARED_REGISTER, // System call for shared register.
+    KERNEL_SYSCALL_SHARED_PUBLISH, // System call for shared publish.
+    KERNEL_SYSCALL_SHARED_READ, // System call for shared read.
+    KERNEL_SYSCALL_SHARED_SNAPSHOT, // System call for shared snapshot.
+    KERNEL_SYSCALL_SHARED_COUNT, // System call for shared count.
+    KERNEL_SYSCALL_SHARED_INFO, // System call for shared info.
+    KERNEL_SYSCALL_STORAGE_GET, // System call for storage get.
+    KERNEL_SYSCALL_STORAGE_SET, // System call for storage set.
+    KERNEL_SYSCALL_THREAD_CURRENT_ID, // System call for thread current id.
+    KERNEL_SYSCALL_THREAD_SPAWN, // System call for thread spawn.
+    KERNEL_SYSCALL_ALARM_CREATE, // System call for alarm create.
+    KERNEL_SYSCALL_ALARM_WAIT, // System call for alarm wait.
+    KERNEL_SYSCALL_ALARM_CANCEL, // System call for alarm cancel.
 };
 
-// ---- Provided by the arch layer, called by the kernel ----
-
-// Fill the top of a new thread's stack so that the first switch into it
-// begins executing entry(arg). Returns the stack pointer to save for it.
+/**
+ * @brief Initialize a stack frame for a new execution context.
+ * @param stack_top Top of the initial stack.
+ * @param entry Entry function.
+ * @param arg Entry argument.
+ * @returns Saved stack pointer for the initial context switch.
+ */
 void *arch_init_stack(void *stack_top, void (*entry)(void *), void *arg);
 
-// True if a stack pointer saved by the context switch is below the lowest
-// address of the stack it belongs to.
+/**
+ * @brief Check whether a saved stack pointer is below its limit.
+ * @param sp Sp supplied by the caller.
+ * @param stack_limit Stack limit supplied by the caller.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool arch_sp_is_below(const void *sp, const void *stack_limit);
 
-// Ask for a context switch. It happens as soon as no interrupt handler is
-// running, which from thread code means immediately.
+/**
+ * @brief Request PendSV on the calling core.
+ * @returns None.
+ */
 void arch_pend_switch(void);
 
-// Kernel/exception execution is privileged; process Thread mode is not.
+/**
+ * @brief Return whether execution is privileged or in an exception.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool arch_privileged(void);
+
+/**
+ * @brief Set Thread-mode privilege for the incoming scheduler context.
+ * @param privileged Privileged supplied by the caller.
+ * @returns None.
+ */
 void arch_set_privilege(bool privileged);
+
+/**
+ * @brief Program the process stack and heap MPU regions on this core.
+ * @param stack Stack base address.
+ * @param stack_size Stack size in bytes.
+ * @param heap Heap base address or heap snapshot.
+ * @param heap_size Heap size in bytes.
+ * @returns None.
+ */
 void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap, size_t heap_size);
+
+/**
+ * @brief Check whether an address range is wholly within executable flash.
+ * @param address Fault address when available.
+ * @param size Size in bytes.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool arch_flash_contains(uintptr_t address, size_t size);
+
+/**
+ * @brief Reset into BOOTSEL USB drive mode.
+ * @returns None.
+ */
 void arch_usbboot(void) __attribute__((noreturn));
+
+/**
+ * @brief Schedule a Pico SDK hardware alarm and pass its token to the callback.
+ * @param period_ms Repeating period in milliseconds.
+ * @param token Unique token passed to the hardware callback.
+ * @returns Hardware alarm ID, or a negative value if unavailable.
+ */
+int32_t arch_alarm_schedule(uint32_t period_ms, uint32_t token);
+
+/**
+ * @brief Cancel a Pico SDK alarm if it was successfully scheduled.
+ * @param id Object or scheduler identifier.
+ * @returns None.
+ */
+void arch_alarm_cancel(int32_t id);
+
+/**
+ * @brief Issue SVC and return the value written by the kernel.
+ * @param number Number supplied by the caller.
+ * @param a A supplied by the caller.
+ * @param b B supplied by the caller.
+ * @param c C supplied by the caller.
+ * @returns Value written to r0 by the SVC handler.
+ */
 uintptr_t arch_syscall(enum kernel_syscall number, uintptr_t a, uintptr_t b, uintptr_t c);
 
-// Start every core. Each one starts the timer interrupt that calls
-// kernel_tick(), then performs its very first switch, into whichever thread
-// the kernel picks for it.
+/**
+ * @brief Initialize each core and start the second core and scheduler.
+ * @returns None.
+ */
 void arch_start(void) __attribute__((noreturn));
 
-// The number of the core this code is running on: 0 or 1.
+/**
+ * @brief Provide the architecture operation for core.
+ * @returns Result of the operation.
+ */
 unsigned arch_core(void);
 
-// Fill in the chip, core type, board and clock frequency.
+/**
+ * @brief Fill processor, board, serial and memory information.
+ * @param info Destination for a snapshot or information structure.
+ * @returns None.
+ */
 void arch_cpu_info(struct cpu_info *info);
 
-// How many bytes of RAM are set aside for malloc() in total.
+/**
+ * @brief Return the SDK heap capacity in bytes.
+ * @returns Available SDK heap bytes.
+ */
 uint32_t arch_heap_size(void);
 
-// Kernel/exception stack for one core. Only the calling core's current usage is available.
+/**
+ * @brief Read kernel stack size and current-core usage.
+ * @param core Core number.
+ * @param size Size in bytes.
+ * @param used Used supplied by the caller.
+ * @returns None.
+ */
 void arch_kernel_stack_info(unsigned core, uint32_t *size, uint32_t *used);
 
-// A free-running count of microseconds. It wraps round after about 71
-// minutes, so only differences between two readings are meaningful.
+/**
+ * @brief Read the free-running microsecond counter.
+ * @returns Wrapping microsecond timestamp.
+ */
 uint32_t arch_micros(void);
 
-// Stop this core until one of its interrupts arrives or another core calls
-// arch_wake_cores().
+/**
+ * @brief Stop the calling core until an interrupt or event arrives.
+ * @returns None.
+ */
 void arch_idle(void);
 
-// Bring any idle core out of arch_idle(), because a thread has become ready.
+/**
+ * @brief Send an event to wake idle cores.
+ * @returns None.
+ */
 void arch_wake_cores(void);
 
-// Take and release the kernel lock, which guards all of the kernel's data.
-// Taking it turns this core's interrupts off, so that the calling code is
-// not switched out, and then waits for the other core to release the lock if
-// it holds it. Releasing it puts interrupts back how they were. Keep the code
-// in between short: the other core may be waiting.
+/**
+ * @brief Take the scheduler spinlock and save the current interrupt state.
+ * @returns Saved interrupt state to pass to arch_unlock.
+ */
 uint32_t arch_lock(void);
+
+/**
+ * @brief Release the scheduler spinlock and restore interrupts.
+ * @param previous Previously saved interrupt state.
+ * @returns None.
+ */
 void arch_unlock(uint32_t previous);
+
+/**
+ * @brief Take the allocator spinlock and save the current interrupt state.
+ * @returns Saved interrupt state to pass to arch_heap_unlock.
+ */
 uint32_t arch_heap_lock(void);
+
+/**
+ * @brief Release the allocator spinlock and restore interrupts.
+ * @param previous Previously saved interrupt state.
+ * @returns None.
+ */
 void arch_heap_unlock(uint32_t previous);
 
-// ---- Provided by the kernel, called by the arch layer ----
-
-// The thread each core is running, indexed by core number. NULL until that
-// core's first switch. The context switch reads this directly.
-extern struct thread *kernel_current[];
-
-// Choose the thread the calling core runs next, make it that core's
-// kernel_current, and return it.
+/**
+ * @brief Release the outgoing thread and choose the next ready thread on this core.
+ * @returns Result of the operation.
+ */
 struct thread *kernel_pick_next(void);
 
-// Advance time by one tick: wake sleepers and end the current time slice.
+/**
+ * @brief Advance core-zero time, wake sleeping threads, and request a context switch.
+ * @returns None.
+ */
 void kernel_tick(void);
 
-// SVC entry: frame contains r0-r3 from Thread mode; r0 is the syscall number.
+/**
+ * @brief Signal the matching process alarm and return its next hardware deadline.
+ * @param token Unique token passed to the hardware callback.
+ * @returns Negative microsecond delay to repeat, or zero to stop.
+ */
+int64_t kernel_alarm_fired(uint32_t token);
+
+/**
+ * @brief Dispatch a system call from the interrupted register frame.
+ * @param frame Frame supplied by the caller.
+ * @returns None.
+ */
 void kernel_svcall(uintptr_t *frame);
+
+/**
+ * @brief Terminate a process after an explicit kernel-detected fault.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool kernel_process_fault(void);
+
+/**
+ * @brief Classify, log, and terminate a process fault without stopping the kernel.
+ * @param cfsr Configurable Fault Status Register value.
+ * @param address Fault address when available.
+ * @param pc Faulting program counter.
+ * @param kind Fault category.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool kernel_process_fault_details(uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind);
+
+extern struct thread *kernel_current[]; // Kernel current.
 
 #endif // __ASSEMBLER__
 

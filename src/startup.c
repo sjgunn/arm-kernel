@@ -6,63 +6,89 @@
 #include "kernel.h"
 #include "process.h"
 
+#define STARTUP_MAGIC 0x53545550u // Startup flash format identifier.
+#define STARTUP_PADDING (STARTUP_IMAGE_BYTES - 12 - STARTUP_MAX_ENTRIES * sizeof(struct startup_entry)) // Padding to whole flash pages.
+
 #ifdef PICO_ON_DEVICE
 #include "hardware/flash.h"
 #include "hardware/regs/addressmap.h"
 #include "pico/flash.h"
 #endif
 
-#define STARTUP_MAGIC 0x53545550u
-#define STARTUP_PADDING (STARTUP_IMAGE_BYTES - 12 - STARTUP_MAX_ENTRIES * sizeof(struct startup_entry))
-
+/**
+ * @brief Persisted startup image: generation, entries, CRC and flash-page padding.
+ */
 struct startup_image
 {
-    uint32_t magic;
-    uint32_t generation;
-    struct startup_entry entries[STARTUP_MAX_ENTRIES];
-    uint32_t crc;
-    uint8_t padding[STARTUP_PADDING];
+    uint32_t magic; // Format identifier used to recognize persisted data.
+    uint32_t generation; // Monotonic configuration or visibility generation.
+    struct startup_entry entries[STARTUP_MAX_ENTRIES]; // Stable-indexed startup command entries.
+    uint32_t crc; // CRC32 of the preceding persisted image bytes.
+    uint8_t padding[STARTUP_PADDING]; // Padding to a whole flash page.
 };
 
 _Static_assert(sizeof(struct startup_entry) == STARTUP_COMMAND_SIZE + 2, "startup entries must be packed");
 _Static_assert(sizeof(struct startup_image) == STARTUP_IMAGE_BYTES, "startup image must fill whole flash pages");
 _Static_assert(STARTUP_IMAGE_BYTES % 256 == 0, "startup image must be page aligned");
 
-static struct startup_image config;
-static struct startup_image pending;
-static int active_sector = -1;
-static bool loaded, ran;
+static struct startup_image config; // Validated configuration cached in RAM.
+static struct startup_image pending; // Candidate image written to flash on the next save.
+static bool loaded; // Whether the flash configuration was loaded.
+static bool ran; // Whether startup commands ran this boot.
 
 #ifdef PICO_ON_DEVICE
-static const struct startup_image *startup_flash_image(unsigned sector)
+/**
+ * @brief Return the configuration image in the final flash sector.
+ * @returns Result of the operation.
+ */
+static const struct startup_image *startup_flash_image(void);
+static uint32_t startup_crc(const struct startup_image *image);
+static bool startup_blank(const struct startup_image *image);
+static bool startup_valid(const struct startup_image *image);
+static enum startup_status startup_save(void);
+static int startup_split(char *command, char **argv);
+
+/**
+ * @brief Return the configuration image in the final flash sector.
+ * @returns Result of the operation.
+ */
+static const struct startup_image *startup_flash_image(void)
 {
-    return (const struct startup_image *)(XIP_BASE + PICO_FLASH_SIZE_BYTES - STARTUP_SECTORS * FLASH_SECTOR_SIZE + sector * FLASH_SECTOR_SIZE);
+    return (const struct startup_image *)(XIP_BASE + PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE);
 }
 
-struct startup_flash_operation
-{
-    unsigned sector;
-    const struct startup_image *image;
-};
-
+/**
+ * @brief Erase and program the configuration from RAM while flash is unavailable.
+ * @param arg Opaque entry argument.
+ * @returns None.
+ */
 static void __no_inline_not_in_flash_func(startup_flash_program)(void *arg)
 {
-    const struct startup_flash_operation *operation = arg;
-    uint32_t offset = PICO_FLASH_SIZE_BYTES - STARTUP_SECTORS * FLASH_SECTOR_SIZE + operation->sector * FLASH_SECTOR_SIZE;
+    const struct startup_image *image = arg;
+    uint32_t offset = PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE;
     flash_range_erase(offset, FLASH_SECTOR_SIZE);
-    flash_range_program(offset, (const uint8_t *)operation->image, STARTUP_IMAGE_BYTES);
+    flash_range_program(offset, (const uint8_t *)image, STARTUP_IMAGE_BYTES);
 }
 
-static bool startup_flash_write(unsigned sector, const struct startup_image *image)
+/**
+ * @brief Write a startup image using the SDK two-core flash lockout.
+ * @param image Startup image to validate or write.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+static bool startup_flash_write(struct startup_image *image)
 {
-    struct startup_flash_operation operation = {.sector = sector, .image = image};
-    return flash_safe_execute(startup_flash_program, &operation, 1000) == PICO_OK;
+    return flash_safe_execute(startup_flash_program, image, 1000) == PICO_OK;
 }
 #else
-const struct startup_image *startup_flash_image(unsigned sector);
-bool startup_flash_write(unsigned sector, const struct startup_image *image);
+const struct startup_image *startup_flash_image(void);
+bool startup_flash_write(struct startup_image *image);
 #endif
 
+/**
+ * @brief Calculate the CRC32 of the serialized startup header and entries.
+ * @param image Startup image to validate or write.
+ * @returns CRC32 of the serialized header and entries.
+ */
 static uint32_t startup_crc(const struct startup_image *image)
 {
     const uint8_t *bytes = (const uint8_t *)image;
@@ -79,6 +105,11 @@ static uint32_t startup_crc(const struct startup_image *image)
     return ~crc;
 }
 
+/**
+ * @brief Check whether the startup flash image is erased.
+ * @param image Startup image to validate or write.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool startup_blank(const struct startup_image *image)
 {
     const uint8_t *bytes = (const uint8_t *)image;
@@ -93,6 +124,11 @@ static bool startup_blank(const struct startup_image *image)
     return true;
 }
 
+/**
+ * @brief Validate the magic, CRC and entry data of a startup image.
+ * @param image Startup image to validate or write.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool startup_valid(const struct startup_image *image)
 {
     if (image->magic != STARTUP_MAGIC || !image->generation || image->crc != startup_crc(image))
@@ -130,11 +166,69 @@ static bool startup_valid(const struct startup_image *image)
     return true;
 }
 
-static bool startup_newer(uint32_t generation, uint32_t previous)
+/**
+ * @brief Program a new generation and update RAM only after verification.
+ * @returns Status code describing the result.
+ */
+static enum startup_status startup_save(void)
 {
-    return !previous || (int32_t)(generation - previous) > 0;
+    pending.generation = config.generation == UINT32_MAX ? 1 : config.generation + 1;
+    pending.crc = startup_crc(&pending);
+    if (!startup_flash_write(&pending) || memcmp(startup_flash_image(), &pending, sizeof pending) != 0)
+    {
+        return STARTUP_FLASH_ERROR;
+    }
+
+    memcpy(&config, &pending, sizeof config);
+    return STARTUP_OK;
 }
 
+/**
+ * @brief Split a persisted command into words without allocating memory.
+ * @param command Command buffer to split or invoke.
+ * @param argv Argument vector.
+ * @returns Argument count, or -1 if the command exceeds the limit.
+ */
+static int startup_split(char *command, char **argv)
+{
+    int argc = 0; // Number of arguments, including the command name.
+    char *p = command; // P.
+    while (*p)
+    {
+        while (*p == ' ')
+        {
+            p++;
+        }
+
+        if (!*p)
+        {
+            break;
+        }
+
+        if (argc == CONSOLE_MAX_ARGS)
+        {
+            return -1;
+        }
+
+        argv[argc++] = p;
+        while (*p && *p != ' ')
+        {
+            p++;
+        }
+
+        if (*p)
+        {
+            *p++ = '\0';
+        }
+    }
+
+    return argc; // Number of arguments, including the command name.
+}
+
+/**
+ * @brief Load and validate the final flash sector; use an empty configuration when blank.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool startup_init(void)
 {
     if (!arch_privileged())
@@ -149,36 +243,27 @@ bool startup_init(void)
 
     memset(&config, 0, sizeof config);
     config.magic = STARTUP_MAGIC;
-    active_sector = -1;
-    bool corrupt = false;
-    for (unsigned sector = 0; sector < STARTUP_SECTORS; sector++)
+    const struct startup_image *image = startup_flash_image();
+    if (startup_valid(image))
     {
-        const struct startup_image *image = startup_flash_image(sector);
-        if (startup_valid(image))
-        {
-            if (active_sector < 0 || startup_newer(image->generation, config.generation))
-            {
-                memcpy(&config, image, sizeof config);
-                active_sector = (int)sector;
-            }
-        }
+        memcpy(&config, image, sizeof config);
+    }
 
-        else if (!startup_blank(image))
-        {
-            corrupt = true;
-        }
+    else if (!startup_blank(image))
+    {
+        kernel_message("startup", SEVERITY_WARNING, "Invalid flash configuration; using an empty configuration");
     }
 
     loaded = true;
-    if (corrupt)
-    {
-        kernel_message("startup", SEVERITY_WARNING, "Invalid flash configuration sector; using %s",
-                       active_sector >= 0 ? "the other sector" : "an empty configuration");
-    }
-
     return true;
 }
 
+/**
+ * @brief Copy a used startup entry by index.
+ * @param index Zero-based index.
+ * @param out Destination populated on success.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool startup_get(unsigned index, struct startup_entry *out)
 {
     if (!startup_init() || index >= STARTUP_MAX_ENTRIES || !out || !config.entries[index].used)
@@ -190,6 +275,10 @@ bool startup_get(unsigned index, struct startup_entry *out)
     return true;
 }
 
+/**
+ * @brief Count used startup entries.
+ * @returns Number of entries or items.
+ */
 unsigned startup_count(void)
 {
     if (!startup_init())
@@ -206,21 +295,9 @@ unsigned startup_count(void)
     return count;
 }
 
-static enum startup_status startup_save(void)
-{
-    unsigned sector = active_sector == 0 ? 1 : 0;
-    pending.generation = config.generation == UINT32_MAX ? 1 : config.generation + 1;
-    pending.crc = startup_crc(&pending);
-    if (!startup_flash_write(sector, &pending) || memcmp(startup_flash_image(sector), &pending, sizeof pending) != 0)
-    {
-        return STARTUP_FLASH_ERROR;
-    }
-
-    memcpy(&config, &pending, sizeof config);
-    active_sector = (int)sector;
-    return STARTUP_OK;
-}
-
+/**
+ * @brief Startup configuration operation result.
+ */
 enum startup_status startup_add(int argc, char **argv, unsigned *index)
 {
     if (!startup_init())
@@ -233,8 +310,8 @@ enum startup_status startup_add(int argc, char **argv, unsigned *index)
         return STARTUP_INVALID;
     }
 
-    char command[STARTUP_COMMAND_SIZE];
-    size_t used = 0;
+    char command[STARTUP_COMMAND_SIZE]; // Persisted command and arguments as a NUL-terminated string.
+    size_t used = 0; // Whether an entry is present or how many bytes are used.
     for (int i = 0; i < argc; i++)
     {
         if (!argv[i] || !*argv[i])
@@ -267,7 +344,7 @@ enum startup_status startup_add(int argc, char **argv, unsigned *index)
     }
 
     command[used] = '\0';
-    unsigned free = 0;
+    unsigned free = 0; // Free.
     while (free < STARTUP_MAX_ENTRIES && config.entries[free].used)
     {
         free++;
@@ -279,11 +356,11 @@ enum startup_status startup_add(int argc, char **argv, unsigned *index)
     }
 
     memcpy(&pending, &config, sizeof pending);
-    struct startup_entry *entry = &pending.entries[free];
+    struct startup_entry *entry = &pending.entries[free]; // Function executed when the process or thread starts.
     entry->used = 1;
     entry->enabled = 1;
     memcpy(entry->command, command, used + 1);
-    enum startup_status status = startup_save();
+    enum startup_status status = startup_save(); // Status.
     if (status == STARTUP_OK)
     {
         *index = free;
@@ -292,6 +369,9 @@ enum startup_status startup_add(int argc, char **argv, unsigned *index)
     return status;
 }
 
+/**
+ * @brief Startup configuration operation result.
+ */
 enum startup_status startup_delete(unsigned index)
 {
     if (!startup_init())
@@ -309,6 +389,9 @@ enum startup_status startup_delete(unsigned index)
     return startup_save();
 }
 
+/**
+ * @brief Startup configuration operation result.
+ */
 enum startup_status startup_enable(unsigned index, bool enabled)
 {
     if (!startup_init())
@@ -331,42 +414,10 @@ enum startup_status startup_enable(unsigned index, bool enabled)
     return startup_save();
 }
 
-static int startup_split(char *command, char **argv)
-{
-    int argc = 0;
-    char *p = command;
-    while (*p)
-    {
-        while (*p == ' ')
-        {
-            p++;
-        }
-
-        if (!*p)
-        {
-            break;
-        }
-
-        if (argc == CONSOLE_MAX_ARGS)
-        {
-            return -1;
-        }
-
-        argv[argc++] = p;
-        while (*p && *p != ' ')
-        {
-            p++;
-        }
-
-        if (*p)
-        {
-            *p++ = '\0';
-        }
-    }
-
-    return argc;
-}
-
+/**
+ * @brief Launch enabled commands once in index order, recording their arguments.
+ * @returns None.
+ */
 void startup_run(void)
 {
     if (!startup_init() || ran)

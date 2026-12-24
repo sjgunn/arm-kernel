@@ -1,168 +1,111 @@
+#include <stdlib.h>
+#include <string.h>
+#include "hardware/gpio.h"
 #include "../process.h"
-#include "blink_hw.h"
 
-#include "../kernel.h"
+#define BLINK_PIN 25
 
-struct blink_state
+static void stop(uint32_t alarm)
 {
-    struct kernel_mutex guard;
-    struct kernel_semaphore signal;
-    uint32_t owner;
-    volatile uint32_t generation;
-    volatile bool pending;
-    int32_t alarm;
-    bool active;
-    bool on;
-};
-
-static struct blink_state blink;
-
-int64_t blink_alarm_fired(uint32_t generation)
-{
-    if (generation != blink.generation)
+    if (alarm)
     {
-        return 0;
+        kernel_alarm_cancel(alarm);
     }
 
-    blink.pending = false;
-    kernel_semaphore_signal(&blink.signal);
-    return 0; // one-shot: a forced kill leaves at most one pending callback
-}
-
-static bool schedule(uint32_t period)
-{
-    blink.pending = true;
-    blink.alarm = blink_alarm_schedule(period, blink.generation);
-    if (blink.alarm < 0)
-    {
-        blink.pending = false;
-        return false;
-    }
-
-    return true;
-}
-
-static void cancel_alarm(void)
-{
-    if (blink.pending)
-    {
-        blink_alarm_cancel(blink.alarm);
-    }
-
-    blink.pending = false;
-    blink.alarm = 0;
-}
-
-static void drain_signals(void)
-{
-    while (kernel_semaphore_try_wait(&blink.signal))
-    {
-    }
+    gpio_put(BLINK_PIN, false);
 }
 
 static void cleanup(void)
 {
-
-    uint32_t id = thread_current_id();
-    kernel_mutex_lock(&blink.guard);
-    if (blink.active && blink.owner == id)
-    {
-        cancel_alarm();
-        blink.generation++;
-        drain_signals();
-        blink_led_set(false);
-        blink.active = false;
-        blink.owner = 0;
-    }
-
-    kernel_mutex_unlock(&blink.guard);
+    stop(0);
 }
 
 static int main(int argc, char **argv)
 {
     uint32_t period = 250;
-
-    if (argc >= 2 && !process_parse_int(argv[1], &period))
+    uint32_t alarm = 0;
+    bool use_alarm = false;
+    if (argc == 3 && strcmp(argv[1], "--alarm") == 0)
     {
-        process_printf("%s", process_blink.usage);
-        return 0;
+        use_alarm = true;
     }
 
-    kernel_mutex_lock(&blink.guard);
-    if (blink.active && thread_exists(blink.owner))
+    else if (argc == 2 && strcmp(argv[1], "--alarm") == 0)
     {
-        uint32_t owner = blink.owner;
-        kernel_mutex_unlock(&blink.guard);
-        process_printf("blink already running (tid %lu)\n", (unsigned long)owner);
-        return 0;
+        use_alarm = true;
     }
 
-    if (blink.active)
+    else if (argc == 2)
     {
-        cancel_alarm();
-    }
-
-    blink.generation++;
-    drain_signals();
-    if (!blink_led_init())
-    {
-        kernel_mutex_unlock(&blink.guard);
-        process_printf("blink: board has no GPIO LED\n");
-        return 0;
-    }
-
-    blink_led_set(false);
-    blink.on = false;
-    blink.owner = thread_current_id();
-    blink.active = true;
-
-    if (!schedule(period))
-    {
-        blink.active = false;
-        blink.owner = 0;
-        kernel_mutex_unlock(&blink.guard);
-        process_printf("blink: no alarm available\n");
-        return 0;
-    }
-
-    kernel_mutex_unlock(&blink.guard);
-
-    for (;;)
-    {
-        if (!kernel_semaphore_wait_cancelable(&blink.signal))
+        if (!process_parse_int(argv[1], &period))
         {
-            return 0;
+            process_print(app_blink.usage);
+            return EXIT_FAILURE;
         }
+    }
 
-        if (process_cancelled())
+    else if (argc != 1)
+    {
+        process_print(app_blink.usage);
+        return EXIT_FAILURE;
+    }
+
+    if (argc == 3 && (!process_parse_int(argv[2], &period)))
+    {
+        process_print(app_blink.usage);
+        return EXIT_FAILURE;
+    }
+
+    if (!period || period > 60000)
+    {
+        process_print(app_blink.usage);
+        return EXIT_FAILURE;
+    }
+
+    gpio_init(BLINK_PIN);
+    gpio_set_dir(BLINK_PIN, GPIO_OUT);
+
+    if (use_alarm && !(alarm = kernel_alarm_create(period)))
+    {
+        stop(0);
+        process_print("blink: no alarm available\n");
+        return EXIT_FAILURE;
+    }
+
+    bool on = false;
+    while (!process_cancelled())
+    {
+        if (use_alarm)
         {
-            return 0;
-        }
-
-        kernel_mutex_lock(&blink.guard);
-        if (blink.active && blink.owner == thread_current_id())
-        {
-            blink.on = !blink.on;
-            blink_led_set(blink.on);
-
-            process_printf("blink: LED %s\n", blink.on ? "on" : "off");
-
-            if (!schedule(period))
+            if (!kernel_alarm_wait(alarm))
             {
-                kernel_mutex_unlock(&blink.guard);
-                process_printf("blink: no alarm available\n");
-                return 0;
+                break;
             }
         }
 
-        kernel_mutex_unlock(&blink.guard);
+        else
+        {
+            process_sleep(period);
+            if (process_cancelled())
+            {
+                break;
+            }
+        }
+
+        on = !on;
+        gpio_put(BLINK_PIN, on);
+        process_print(on ? "LED on\n" : "LED off\n");
     }
+
+    stop(alarm);
+    return EXIT_SUCCESS;
 }
 
-const struct process process_blink = {
+const struct process app_blink = {
     .name = "blink",
-    .help = "[period_ms]: toggle the on-board LED",
-    .usage = "usage: blink [period_ms 1-60000]\n  default: 250 ms; one instance at a time\n",
+    .help = "Toggles the on-board LED",
+    .usage = "usage: blink [--alarm] [period_ms 1-60000]\n  default: 250 ms; one instance at a time\n--alarm: use kernel alarm for timing instead of process sleeping\n",
+    .singleton = true,
     .entry = main,
     .cleanup = cleanup,
 };

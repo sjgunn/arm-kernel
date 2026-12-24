@@ -92,6 +92,18 @@ void arch_usbboot(void)
     abort();
 }
 
+int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
+{
+    (void)period;
+    (void)token;
+    return 1;
+}
+
+void arch_alarm_cancel(int32_t id)
+{
+    (void)id;
+}
+
 uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
 {
     (void)n;
@@ -151,11 +163,11 @@ int main(void)
     struct message_info info;
 
     ticks = 123;
-    idle_ticks[0] = 45;
-    idle_ticks[1] = 67;
+    idle[0].cpu_us = 45;
+    idle[1].cpu_us = 67;
     struct kernel_load load;
     kernel_load_info(&load);
-    assert(load.ticks == 123 && load.idle[0] == 45 && load.idle[1] == 67);
+    assert(load.ticks == 123 && load.idle_us[0] == 45 && load.idle_us[1] == 67);
 
     uint8_t stack[129];
     memset(stack, STACK_FILL, sizeof stack);

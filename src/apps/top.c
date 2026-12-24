@@ -8,11 +8,11 @@
 
 struct task_table
 {
-    struct thread_info info[KERNEL_MAX_THREAD_INFO];
-    uint32_t shown_id[KERNEL_MAX_THREAD_INFO];
-    uint64_t shown_cpu_us[KERNEL_MAX_THREAD_INFO][KERNEL_CORES];
-    unsigned parent[KERNEL_MAX_THREAD_INFO];
-    unsigned order[KERNEL_MAX_THREAD_INFO];
+    struct process_info info[KERNEL_MAX_PROCESS_INFO];
+    uint32_t shown_id[KERNEL_MAX_PROCESS_INFO];
+    uint64_t shown_cpu_us[KERNEL_MAX_PROCESS_INFO][KERNEL_CORES];
+    unsigned parent[KERNEL_MAX_PROCESS_INFO];
+    unsigned order[KERNEL_MAX_PROCESS_INFO];
     uint32_t shown_at_tick;
     uint64_t shown_idle_us[KERNEL_CORES];
     struct kernel_load load;
@@ -63,14 +63,14 @@ static const char *load_color(uint32_t percent, const char *normal)
     return normal;
 }
 
-static const char *state_color(const struct thread_info *thread)
+static const char *state_color(const struct process_info *thread)
 {
     if (thread->cancel_requested)
     {
         return YELLOW;
     }
 
-    if (thread->state == THREAD_EXITING)
+    if (thread->state == PROCESS_EXITING)
     {
         return MAGENTA;
     }
@@ -80,17 +80,17 @@ static const char *state_color(const struct thread_info *thread)
         return GREEN;
     }
 
-    if (thread->state == THREAD_READY)
+    if (thread->state == PROCESS_READY)
     {
         return FRAME;
     }
 
-    if (thread->state == THREAD_SLEEPING)
+    if (thread->state == PROCESS_SLEEPING)
     {
         return BLUE;
     }
 
-    if (thread->state == THREAD_BLOCKED)
+    if (thread->state == PROCESS_BLOCKED)
     {
         return YELLOW;
     }
@@ -100,12 +100,12 @@ static const char *state_color(const struct thread_info *thread)
 
 static unsigned previous_index(const struct task_table *table, uint32_t id, unsigned index)
 {
-    if (index < KERNEL_MAX_THREAD_INFO && table->shown_id[index] == id)
+    if (index < KERNEL_MAX_PROCESS_INFO && table->shown_id[index] == id)
     {
         return index;
     }
 
-    for (unsigned i = 0; i < KERNEL_MAX_THREAD_INFO; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESS_INFO; i++)
     {
         if (table->shown_id[i] == id)
         {
@@ -113,7 +113,7 @@ static unsigned previous_index(const struct task_table *table, uint32_t id, unsi
         }
     }
 
-    return KERNEL_MAX_THREAD_INFO;
+    return KERNEL_MAX_PROCESS_INFO;
 }
 
 static void command_name(uint32_t id, const char *name, char *command)
@@ -142,7 +142,7 @@ static unsigned find_thread(const struct task_table *table, uint32_t id)
 
 static unsigned parent_index(const struct task_table *table, unsigned index)
 {
-    const struct thread_info *thread = &table->info[index];
+    const struct process_info *thread = &table->info[index];
     if (thread->idle)
     {
         return table->count;
@@ -206,7 +206,7 @@ static void build_tree(struct task_table *table)
         }
     }
 
-    unsigned stack[KERNEL_MAX_THREAD_INFO];
+    unsigned stack[KERNEL_MAX_PROCESS_INFO];
     unsigned depth = 0, next = 0, position = 0;
     while (position < table->count)
     {
@@ -315,7 +315,7 @@ static void render(struct task_table *table)
     uint32_t seconds = now / (1000 / KERNEL_TICK_MS);
 
     process_print(FRAME "╔═══════════╦══════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗" RESET "\n");
-    snprintf(scratch, sizeof scratch, "%u / %u processes, %ux %s @ %lu MHz, serial: " DIM "%s", count, KERNEL_MAX_THREAD_INFO, cpu->cores, cpu->core, (unsigned long)(cpu->clock_hz / 1000000), cpu->serial);
+    snprintf(scratch, sizeof scratch, "%u / %u processes, %ux %s @ %lu MHz, serial: " DIM "%s", count, KERNEL_MAX_PROCESS_INFO, cpu->cores, cpu->core, (unsigned long)(cpu->clock_hz / 1000000), cpu->serial);
     process_printf(FRAME "║ " RESET "%03lu:%02lu:%02lu" FRAME " ║ " RESET "%s%*s" RESET FRAME " ║" RESET "\n", (unsigned long)(seconds / 3600), (unsigned long)(seconds / 60 % 60), (unsigned long)(seconds % 60), scratch, SUMMARY_PADDING - (int)strlen(scratch) + 4, "");
     process_print(FRAME "╠═══════════╩══════════════════════════════════════════════════════════════════════════════════════════════════════════════════╣" RESET "\n");
 
@@ -375,14 +375,14 @@ static void render(struct task_table *table)
     for (unsigned i = 0; i < count; i++)
     {
         unsigned index = table->order[i];
-        const struct thread_info *thread = &table->info[index];
+        const struct process_info *thread = &table->info[index];
         unsigned previous = previous_index(table, thread->id, index);
         uint64_t used = thread->cpu_us;
         unsigned active_cores = 0;
         for (unsigned core = 0; core < KERNEL_CORES; core++)
         {
             uint64_t core_used = thread->cpu_us_core[core];
-            if (previous < KERNEL_MAX_THREAD_INFO)
+            if (previous < KERNEL_MAX_PROCESS_INFO)
             {
                 uint64_t before = table->shown_cpu_us[previous][core];
                 used -= before;
@@ -421,7 +421,7 @@ static void render(struct task_table *table)
             snprintf(core, sizeof core, "%c", 48 + thread->core);
         }
 
-        const char *state = thread_state_name(thread);
+        const char *state = process_state_name(thread);
         const char *color = state_color(thread);
         command_name(thread->id, thread->name, scratch);
         size_t length = strlen(scratch);
@@ -470,7 +470,7 @@ static void render(struct task_table *table)
     table->drawn_count = count;
     table->drawn = true;
 
-    for (unsigned i = 0; i < KERNEL_MAX_THREAD_INFO; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESS_INFO; i++)
     {
         table->shown_id[i] = i < count ? table->info[i].id : 0;
         for (unsigned core = 0; core < KERNEL_CORES; core++)
@@ -508,7 +508,7 @@ static int main(int argc, char **argv)
         process_set_storage(table);
     }
 
-    table->count = kernel_thread_info(table->info, KERNEL_MAX_THREAD_INFO);
+    table->count = kernel_process_info(table->info, KERNEL_MAX_PROCESS_INFO);
     kernel_load_info(&table->load);
     render(table);
     return EXIT_SUCCESS;

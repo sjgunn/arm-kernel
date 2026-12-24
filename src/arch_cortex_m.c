@@ -1,7 +1,6 @@
 // CPU-specific half of the kernel for the RP2350 Cortex-M33.
 
 #include "arch.h"
-
 #include <stdint.h>
 
 #include "hardware/clocks.h"
@@ -9,6 +8,7 @@
 #include "hardware/irq.h"
 #include "hardware/regs/addressmap.h"
 #include "hardware/regs/m33.h"
+#include "hardware/regs/sio.h"
 #include "hardware/structs/scb.h"
 #include "hardware/structs/systick.h"
 #include "hardware/structs/watchdog.h"
@@ -19,99 +19,267 @@
 #include "pico/bootrom.h"
 #include "pico/flash.h"
 #include "pico/multicore.h"
+#include "pico/time.h"
 #include "pico/unique_id.h"
 
-// The stack of a thread that is not running, lowest address first. The saved
-// stack pointer in struct thread points at r4.
-//
-// The CPU pushes the upper block by itself when any exception is taken and
-// pops it again on exception return. isr_pendsv pushes and pops the lower
-// block. (On the Cortex-M33, a thread that has used floating point has extra
-// FP registers in between; a new thread has not, so they do not appear here.)
-struct frame
-{
-    // Saved by isr_pendsv
-    uint32_t r4, r5, r6, r7, r8, r9, r10, r11;
-    uint32_t exc_return;
-    // Saved by the CPU
-    uint32_t r0, r1, r2, r3, r12, lr, pc, xpsr;
-};
-
-// Value the CPU expects in LR on exception return to mean: go back to thread
-// mode, use the process stack pointer (PSP), no floating-point state stacked.
-#define EXC_RETURN_THREAD_PSP 0xfffffffdu
-
-// The only bit that must be set in a fresh status register: Thumb state.
-#define XPSR_THUMB 0x01000000u
-
-// Bits in the CPU's own control registers.
+#define EXC_RETURN_THREAD_PSP 0xfffffffdu // Exception return to Thread mode on PSP without FP state.
+#define XPSR_THUMB 0x01000000u // Thumb-state bit in a fresh exception frame.
 #define ICSR_PENDSVSET (1u << 28) // request the PendSV exception
 #define SYSTICK_ENABLE (1u << 0) // start counting
 #define SYSTICK_TICKINT (1u << 1) // raise the SysTick exception at zero
 #define SYSTICK_CLKSOURCE (1u << 2) // count system clock cycles
-#define SYSTICK_MAX_RELOAD 0x00ffffffu
-#define CONTROL_NPRIV (1u << 0)
-#define CFSR_MMARVALID (1u << 7)
+#define SYSTICK_MAX_RELOAD 0x00ffffffu // Maximum 24-bit SysTick reload value.
+#define CONTROL_NPRIV (1u << 0) // CONTROL bit that selects unprivileged Thread mode.
+#define CFSR_MMARVALID (1u << 7) // CFSR bit indicating a valid MemManage fault address.
+#define MPU_FLASH_REGION 0 // MPU region for executable flash.
+#define MPU_STACK_REGION 1 // MPU region for the current process stack.
+#define MPU_HEAP_REGION 2 // MPU region for the current process heap.
+#define MPU_SHARED_REGION 3 // MPU region for fixed shared RAM.
+#define MPU_IO_REGION 4 // MPU region for GPIO IO bank and aliases.
+#define MPU_PADS_REGION 5 // MPU region for GPIO pads and aliases.
+#define MPU_SIO_GPIO_REGION 6 // MPU region for SIO GPIO registers.
+#define MPU_GPIO_BANK_SIZE 0x4000 // GPIO bank size including atomic aliases.
+#define MPU_SIO_GPIO_SIZE 0x40 // GPIO-only SIO span; FIFO and spinlocks are excluded.
+#define MPU_REG(offset) (*(volatile uint32_t *)(PPB_BASE + (offset))) // Access an MPU register in the private peripheral bus.
+#define MPU_RW (1u << M33_MPU_RBAR_AP_LSB) // Read/write MPU access encoding.
+#define MPU_RO (3u << M33_MPU_RBAR_AP_LSB) // Read-only MPU access encoding.
+#define MPU_INNER_SHAREABLE (3u << M33_MPU_RBAR_SH_LSB) // Inner-shareable MPU encoding.
+#define MPU_DEVICE_ATTRIBUTE (1u << M33_MPU_RLAR_ATTRINDX_LSB) // Device memory attribute index in RLAR.
+#define KERNEL_SPIN_LOCK spin_lock_instance(PICO_SPINLOCK_ID_OS1) // SDK spinlock reserved for kernel scheduler state.
+#define HEAP_SPIN_LOCK spin_lock_instance(PICO_SPINLOCK_ID_OS2) // SDK spinlock reserved for allocator bookkeeping.
 
-#define MPU_FLASH_REGION 0
-#define MPU_STACK_REGION 1
-#define MPU_HEAP_REGION 2
-#define MPU_SHARED_REGION 3
-#define MPU_REG(offset) (*(volatile uint32_t *)(PPB_BASE + (offset)))
-#define MPU_RW (1u << M33_MPU_RBAR_AP_LSB)
-#define MPU_RO (3u << M33_MPU_RBAR_AP_LSB)
-#define MPU_INNER_SHAREABLE (3u << M33_MPU_RBAR_SH_LSB)
+/**
+ * @brief Cortex-M33 exception frame saved by PendSV and the CPU.
+ */
+struct frame
+{
+    uint32_t r4; // Saved general-purpose register r4.
+    uint32_t r5; // Saved general-purpose register r5.
+    uint32_t r6; // Saved general-purpose register r6.
+    uint32_t r7; // Saved general-purpose register r7.
+    uint32_t r8; // Saved general-purpose register r8.
+    uint32_t r9; // Saved general-purpose register r9.
+    uint32_t r10; // Saved general-purpose register r10.
+    uint32_t r11; // Saved general-purpose register r11.
+    uint32_t exc_return; // Exc return.
+    uint32_t r0; // Automatically stacked register r0.
+    uint32_t r1; // Automatically stacked register r1.
+    uint32_t r2; // Automatically stacked register r2.
+    uint32_t r3; // Automatically stacked register r3.
+    uint32_t r12; // Automatically stacked register r12.
+    uint32_t lr; // Automatically stacked link register.
+    uint32_t pc; // Automatically stacked program counter.
+    uint32_t xpsr; // Automatically stacked program status register.
+};
 
-static void mpu_region(unsigned region, uintptr_t base, size_t size, bool writable)
+_Static_assert(SIO_GPIO_HI_OE_SET_OFFSET + 4 <= MPU_SIO_GPIO_SIZE, "GPIO output-enable registers must be mapped");
+_Static_assert(SIO_FIFO_ST_OFFSET >= MPU_SIO_GPIO_SIZE, "SIO FIFO must remain privileged");
+_Static_assert(SIO_SPINLOCK_ST_OFFSET >= MPU_SIO_GPIO_SIZE, "SIO spinlocks must remain privileged");
+_Static_assert(REG_ALIAS_CLR_BITS + 0x100 <= MPU_GPIO_BANK_SIZE, "GPIO atomic aliases must be mapped");
+
+/**
+ * @brief Alarm callback.
+ * @param id Object or scheduler identifier.
+ * @param arg Opaque entry argument.
+ * @returns Negative microsecond delay to repeat, or zero to stop.
+ */
+static int64_t alarm_callback(alarm_id_t id, void *arg);
+static void mpu_init(void);
+static uint32_t fault_pc(const uint32_t *frame);
+static uint32_t fault_address(uint32_t cfsr);
+static void start_tick(void);
+static void fpu_init(void);
+
+/**
+ * @brief Alarm callback.
+ * @param id Object or scheduler identifier.
+ * @param arg Opaque entry argument.
+ * @returns Negative microsecond delay to repeat, or zero to stop.
+ */
+static int64_t alarm_callback(alarm_id_t id, void *arg)
+{
+    (void)id;
+    return kernel_alarm_fired((uint32_t)(uintptr_t)arg);
+}
+
+/**
+ * @brief Program an MPU region with normal or device memory attributes.
+ * @param region Region supplied by the caller.
+ * @param base Base supplied by the caller.
+ * @param size Size in bytes.
+ * @param writable Writable supplied by the caller.
+ * @param device Device supplied by the caller.
+ * @returns None.
+ */
+static void mpu_region(unsigned region, uintptr_t base, size_t size, bool writable, bool device)
 {
     MPU_REG(M33_MPU_RNR_OFFSET) = region;
     MPU_REG(M33_MPU_RLAR_OFFSET) = 0;
     if (size)
     {
         hard_assert(base % 32 == 0 && size % 32 == 0 && size >= 32);
-        MPU_REG(M33_MPU_RBAR_OFFSET) = base | MPU_INNER_SHAREABLE | (writable ? MPU_RW : MPU_RO) |
-                                       (writable ? M33_MPU_RBAR_XN_BITS : 0);
-        MPU_REG(M33_MPU_RLAR_OFFSET) = ((base + size - 1) & M33_MPU_RLAR_LIMIT_BITS) | M33_MPU_RLAR_EN_BITS;
+        MPU_REG(M33_MPU_RBAR_OFFSET) = base | MPU_INNER_SHAREABLE | (writable ? MPU_RW : MPU_RO) | (writable ? M33_MPU_RBAR_XN_BITS : 0);
+        MPU_REG(M33_MPU_RLAR_OFFSET) = ((base + size - 1) & M33_MPU_RLAR_LIMIT_BITS) | (device ? MPU_DEVICE_ATTRIBUTE : 0) | M33_MPU_RLAR_EN_BITS;
     }
 }
 
+/**
+ * @brief Initialize MPU regions, including GPIO banks and their atomic aliases.
+ * @returns None.
+ */
 static void mpu_init(void)
 {
     hard_assert((MPU_REG(M33_MPU_TYPE_OFFSET) & M33_MPU_TYPE_DREGION_BITS) >> M33_MPU_TYPE_DREGION_LSB == 8);
     MPU_REG(M33_MPU_CTRL_OFFSET) = 0;
     for (unsigned i = 0; i < 8; i++)
     {
-        mpu_region(i, 0, 0, false);
+        mpu_region(i, 0, 0, false, false);
     }
 
-    MPU_REG(M33_MPU_MAIR0_OFFSET) = 0x44; // normal, non-cacheable
-    mpu_region(MPU_FLASH_REGION, XIP_BASE, PICO_FLASH_SIZE_BYTES, false);
+    MPU_REG(M33_MPU_MAIR0_OFFSET) = 0x44; // 0: normal, non-cacheable; 1: Device-nGnRnE
+    mpu_region(MPU_FLASH_REGION, XIP_BASE, PICO_FLASH_SIZE_BYTES, false, false);
     size_t shared_size;
     void *shared = kernel_shared_region(&shared_size);
-    mpu_region(MPU_SHARED_REGION, (uintptr_t)shared, shared_size, true);
+    mpu_region(MPU_SHARED_REGION, (uintptr_t)shared, shared_size, true, false);
+    mpu_region(MPU_IO_REGION, IO_BANK0_BASE, MPU_GPIO_BANK_SIZE, true, true);
+    mpu_region(MPU_PADS_REGION, PADS_BANK0_BASE, MPU_GPIO_BANK_SIZE, true, true);
+    // GPIO input/output registers; the FIFO and spinlocks remain privileged.
+    mpu_region(MPU_SIO_GPIO_REGION, SIO_BASE, MPU_SIO_GPIO_SIZE, true, true);
     MPU_REG(M33_MPU_CTRL_OFFSET) = M33_MPU_CTRL_PRIVDEFENA_BITS | M33_MPU_CTRL_ENABLE_BITS;
     __asm volatile("dsb\n isb" : : : "memory");
 }
 
-void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap, size_t heap_size)
+/**
+ * @brief Fault pc.
+ * @param frame Frame supplied by the caller.
+ * @returns Faulting program counter, or zero when the frame is invalid.
+ */
+static uint32_t fault_pc(const uint32_t *frame)
 {
-    mpu_region(MPU_STACK_REGION, stack, stack_size, true);
-    mpu_region(MPU_HEAP_REGION, heap, heap_size, true);
+    uintptr_t address = (uintptr_t)frame;
+    if (address % 4 || address < SRAM_BASE || address > SRAM_END - 8 * sizeof(uint32_t))
+    {
+        return 0;
+    }
+
+    return frame[6];
+}
+
+/**
+ * @brief Fault address.
+ * @param cfsr Configurable Fault Status Register value.
+ * @returns Fault address, or zero when the CFSR has no valid address.
+ */
+static uint32_t fault_address(uint32_t cfsr)
+{
+    if (cfsr & CFSR_MMARVALID)
+    {
+        return scb_hw->mmfar;
+    }
+
+    if (cfsr & M33_CFSR_BFSR_BFARVALID_BITS)
+    {
+        return scb_hw->bfar;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief Start tick.
+ * @returns None.
+ */
+static void start_tick(void)
+{
+    uint32_t reload = clock_get_hz(clk_sys) / 1000 * KERNEL_TICK_MS - 1;
+    hard_assert(reload <= SYSTICK_MAX_RELOAD);
+
+    systick_hw->rvr = reload;
+    systick_hw->cvr = 0;
+    systick_hw->csr = SYSTICK_CLKSOURCE | SYSTICK_TICKINT | SYSTICK_ENABLE;
+}
+
+/**
+ * @brief Enable unprivileged GPIO and floating-point coprocessor access and eager FP saving.
+ * @returns None.
+ */
+static void fpu_init(void)
+{
+    scb_hw->cpacr |= M33_CPACR_CP0_BITS | M33_CPACR_CP10_BITS | M33_CPACR_CP11_BITS;
+    volatile uint32_t *fpccr = (volatile uint32_t *)(PPB_BASE + M33_FPCCR_OFFSET);
+    // PendSV restores FP registers itself; deferred saving could fault there.
+    *fpccr = (*fpccr & ~(M33_FPCCR_LSPEN_BITS | M33_FPCCR_LSPACT_BITS)) | M33_FPCCR_ASPEN_BITS;
     __asm volatile("dsb\n isb" : : : "memory");
 }
 
+/**
+ * @brief Schedule a Pico SDK hardware alarm and pass its token to the callback.
+ * @param period_ms Repeating period in milliseconds.
+ * @param token Unique token passed to the hardware callback.
+ * @returns Hardware alarm ID, or a negative value if unavailable.
+ */
+int32_t arch_alarm_schedule(uint32_t period_ms, uint32_t token)
+{
+    return add_alarm_in_ms(period_ms, alarm_callback, (void *)(uintptr_t)token, true);
+}
+
+/**
+ * @brief Cancel a Pico SDK alarm if it was successfully scheduled.
+ * @param id Object or scheduler identifier.
+ * @returns None.
+ */
+void arch_alarm_cancel(int32_t id)
+{
+    if (id >= 0)
+    {
+        cancel_alarm(id);
+    }
+}
+
+/**
+ * @brief Program the process stack and heap MPU regions on this core.
+ * @param stack Stack base address.
+ * @param stack_size Stack size in bytes.
+ * @param heap Heap base address or heap snapshot.
+ * @param heap_size Heap size in bytes.
+ * @returns None.
+ */
+void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap, size_t heap_size)
+{
+    mpu_region(MPU_STACK_REGION, stack, stack_size, true, false);
+    mpu_region(MPU_HEAP_REGION, heap, heap_size, true, false);
+    __asm volatile("dsb\n isb" : : : "memory");
+}
+
+/**
+ * @brief Check whether an address range is wholly within executable flash.
+ * @param address Fault address when available.
+ * @param size Size in bytes.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool arch_flash_contains(uintptr_t address, size_t size)
 {
     return address >= XIP_BASE && address - XIP_BASE <= PICO_FLASH_SIZE_BYTES &&
            size <= PICO_FLASH_SIZE_BYTES - (address - XIP_BASE);
 }
 
+/**
+ * @brief Reset into BOOTSEL USB drive mode.
+ * @returns None.
+ */
 void arch_usbboot(void)
 {
     reset_usb_boot(0, 0);
     panic("usbboot returned");
 }
 
+/**
+ * @brief Initialize a stack frame for a new execution context.
+ * @param stack_top Top of the initial stack.
+ * @param entry Entry function.
+ * @param arg Entry argument.
+ * @returns Saved stack pointer for the initial context switch.
+ */
 void *arch_init_stack(void *stack_top, void (*entry)(void *), void *arg)
 {
     // The CPU requires the stack to be 8-byte aligned above its part of the frame.
@@ -128,11 +296,21 @@ void *arch_init_stack(void *stack_top, void (*entry)(void *), void *arg)
     return f;
 }
 
+/**
+ * @brief Check whether a saved stack pointer is below its limit.
+ * @param sp Sp supplied by the caller.
+ * @param stack_limit Stack limit supplied by the caller.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool arch_sp_is_below(const void *sp, const void *stack_limit)
 {
     return (uintptr_t)sp < (uintptr_t)stack_limit;
 }
 
+/**
+ * @brief Request PendSV on the calling core.
+ * @returns None.
+ */
 void arch_pend_switch(void)
 {
     scb_hw->icsr = ICSR_PENDSVSET;
@@ -140,14 +318,24 @@ void arch_pend_switch(void)
     __asm volatile("dsb\n isb");
 }
 
+/**
+ * @brief Return whether execution is privileged or in an exception.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool arch_privileged(void)
 {
-    uint32_t ipsr, control;
+    uint32_t ipsr; // Ipsr.
+    uint32_t control; // Control.
     __asm volatile("mrs %0, ipsr" : "=r"(ipsr));
     __asm volatile("mrs %0, control" : "=r"(control));
     return ipsr || !(control & CONTROL_NPRIV);
 }
 
+/**
+ * @brief Set Thread-mode privilege for the incoming scheduler context.
+ * @param privileged Privileged supplied by the caller.
+ * @returns None.
+ */
 void arch_set_privilege(bool privileged)
 {
     uint32_t control;
@@ -165,6 +353,14 @@ void arch_set_privilege(bool privileged)
     __asm volatile("msr control, %0\n isb" : : "r"(control) : "memory");
 }
 
+/**
+ * @brief Issue SVC and return the value written by the kernel.
+ * @param number Number supplied by the caller.
+ * @param a A supplied by the caller.
+ * @param b B supplied by the caller.
+ * @param c C supplied by the caller.
+ * @returns Value written to r0 by the SVC handler.
+ */
 uintptr_t arch_syscall(enum kernel_syscall number, uintptr_t a, uintptr_t b, uintptr_t c)
 {
     register uintptr_t r0 __asm("r0") = number;
@@ -175,24 +371,38 @@ uintptr_t arch_syscall(enum kernel_syscall number, uintptr_t a, uintptr_t b, uin
     return r0;
 }
 
-// "Wait for event" sleeps until an interrupt arrives or any core executes
-// "send event". An event sent just before the wait is remembered, so a nudge
-// is never missed.
+/**
+ * @brief Stop the calling core until an interrupt or event arrives.
+ * @returns None.
+ */
 void arch_idle(void)
 {
     __asm volatile("wfe");
 }
 
+/**
+ * @brief Send an event to wake idle cores.
+ * @returns None.
+ */
 void arch_wake_cores(void)
 {
     __asm volatile("sev");
 }
 
+/**
+ * @brief Provide the architecture operation for core.
+ * @returns Result of the operation.
+ */
 unsigned arch_core(void)
 {
     return get_core_num();
 }
 
+/**
+ * @brief Fill processor, board, serial and memory information.
+ * @param info Destination for a snapshot or information structure.
+ * @returns None.
+ */
 void arch_cpu_info(struct cpu_info *info)
 {
     extern char __flash_binary_start, __flash_binary_end, __end__;
@@ -220,19 +430,32 @@ void arch_cpu_info(struct cpu_info *info)
     info->serial = info->serial_storage;
 }
 
+/**
+ * @brief Read the free-running microsecond counter.
+ * @returns Wrapping microsecond timestamp.
+ */
 uint32_t arch_micros(void)
 {
     return time_us_32();
 }
 
-// The pico-sdk's linker script gives the heap all the RAM between the end of
-// the program's own data and the top of main memory.
+/**
+ * @brief Return the SDK heap capacity in bytes.
+ * @returns Available SDK heap bytes.
+ */
 uint32_t arch_heap_size(void)
 {
     extern char __end__, __HeapLimit;
     return (uint32_t)(&__HeapLimit - &__end__);
 }
 
+/**
+ * @brief Read kernel stack size and current-core usage.
+ * @param core Core number.
+ * @param size Size in bytes.
+ * @param used Used supplied by the caller.
+ * @returns None.
+ */
 void arch_kernel_stack_info(unsigned core, uint32_t *size, uint32_t *used)
 {
     extern char __StackBottom, __StackTop, __StackOneBottom, __StackOneTop;
@@ -251,65 +474,59 @@ void arch_kernel_stack_info(unsigned core, uint32_t *size, uint32_t *used)
     }
 }
 
-// One of the spinlocks the pico-sdk sets aside for an operating system. A
-// spinlock is the simplest lock there is: a core that finds it taken just
-// keeps trying until the other core lets go.
-#define KERNEL_SPIN_LOCK spin_lock_instance(PICO_SPINLOCK_ID_OS1)
-#define HEAP_SPIN_LOCK spin_lock_instance(PICO_SPINLOCK_ID_OS2)
-
+/**
+ * @brief Take the scheduler spinlock and save the current interrupt state.
+ * @returns Saved interrupt state to pass to arch_unlock.
+ */
 uint32_t arch_lock(void)
 {
     return spin_lock_blocking(KERNEL_SPIN_LOCK);
 }
 
+/**
+ * @brief Release the scheduler spinlock and restore interrupts.
+ * @param previous Previously saved interrupt state.
+ * @returns None.
+ */
 void arch_unlock(uint32_t previous)
 {
     spin_unlock(KERNEL_SPIN_LOCK, previous);
 }
 
+/**
+ * @brief Take the allocator spinlock and save the current interrupt state.
+ * @returns Saved interrupt state to pass to arch_heap_unlock.
+ */
 uint32_t arch_heap_lock(void)
 {
     return spin_lock_blocking(HEAP_SPIN_LOCK);
 }
 
+/**
+ * @brief Release the allocator spinlock and restore interrupts.
+ * @param previous Previously saved interrupt state.
+ * @returns None.
+ */
 void arch_heap_unlock(uint32_t previous)
 {
     spin_unlock(HEAP_SPIN_LOCK, previous);
 }
 
-// The tick. Runs as the SysTick exception handler; defining isr_systick here
-// replaces the pico-sdk's default (weak) handler.
+/**
+ * @brief Handle the systick exception.
+ * @returns None.
+ */
 void isr_systick(void)
 {
     kernel_tick();
 }
 
-static uint32_t fault_pc(const uint32_t *frame)
-{
-    uintptr_t address = (uintptr_t)frame;
-    if (address % 4 || address < SRAM_BASE || address > SRAM_END - 8 * sizeof(uint32_t))
-    {
-        return 0;
-    }
-
-    return frame[6];
-}
-
-static uint32_t fault_address(uint32_t cfsr)
-{
-    if (cfsr & CFSR_MMARVALID)
-    {
-        return scb_hw->mmfar;
-    }
-
-    if (cfsr & M33_CFSR_BFSR_BFARVALID_BITS)
-    {
-        return scb_hw->bfar;
-    }
-
-    return 0;
-}
-
+/**
+ * @brief Handle a MemManage fault and terminate an unprivileged process when possible.
+ * @param exception_return Exception return supplied by the caller.
+ * @param frame Frame supplied by the caller.
+ * @returns None.
+ */
 void kernel_memmanage(uint32_t exception_return, const uint32_t *frame)
 {
     uint32_t cfsr = scb_hw->cfsr;
@@ -325,6 +542,12 @@ void kernel_memmanage(uint32_t exception_return, const uint32_t *frame)
           (unsigned long)exception_return, (unsigned long)(uintptr_t)frame);
 }
 
+/**
+ * @brief Handle a UsageFault and terminate an unprivileged process when possible.
+ * @param exception_return Exception return supplied by the caller.
+ * @param frame Frame supplied by the caller.
+ * @returns None.
+ */
 void kernel_usagefault(uint32_t exception_return, const uint32_t *frame)
 {
     uint32_t cfsr = scb_hw->cfsr;
@@ -339,6 +562,12 @@ void kernel_usagefault(uint32_t exception_return, const uint32_t *frame)
           (unsigned long)exception_return, (unsigned long)(uintptr_t)frame);
 }
 
+/**
+ * @brief Handle a HardFault and terminate an unprivileged process when possible.
+ * @param exception_return Exception return supplied by the caller.
+ * @param frame Frame supplied by the caller.
+ * @returns None.
+ */
 void kernel_hardfault(uint32_t exception_return, const uint32_t *frame)
 {
     uint32_t cfsr = scb_hw->cfsr;
@@ -353,44 +582,37 @@ void kernel_hardfault(uint32_t exception_return, const uint32_t *frame)
           (unsigned long)address, (unsigned long)exception_return, (unsigned long)(uintptr_t)frame);
 }
 
+/**
+ * @brief Enter the MemManage handler with the interrupted frame.
+ * @returns Transfers control to kernel_memmanage.
+ */
 __attribute__((naked)) void isr_memmanage(void)
 {
     __asm volatile("mov r0, lr\n tst lr, #4\n ite eq\n mrseq r1, msp\n mrsne r1, psp\n b kernel_memmanage");
 }
 
+/**
+ * @brief Enter the UsageFault handler with the interrupted frame.
+ * @returns Transfers control to kernel_usagefault.
+ */
 __attribute__((naked)) void isr_usagefault(void)
 {
     __asm volatile("mov r0, lr\n tst lr, #4\n ite eq\n mrseq r1, msp\n mrsne r1, psp\n b kernel_usagefault");
 }
 
+/**
+ * @brief Enter the HardFault handler with the interrupted frame.
+ * @returns Transfers control to kernel_hardfault.
+ */
 __attribute__((naked)) void isr_hardfault(void)
 {
     __asm volatile("mov r0, lr\n tst lr, #4\n ite eq\n mrseq r1, msp\n mrsne r1, psp\n b kernel_hardfault");
 }
 
-// SysTick is a 24-bit down-counter built into the CPU. It counts system clock
-// cycles from the reload value to zero, raises its exception, and starts again.
-static void start_tick(void)
-{
-    uint32_t reload = clock_get_hz(clk_sys) / 1000 * KERNEL_TICK_MS - 1;
-    hard_assert(reload <= SYSTICK_MAX_RELOAD);
-
-    systick_hw->rvr = reload;
-    systick_hw->cvr = 0;
-    systick_hw->csr = SYSTICK_CLKSOURCE | SYSTICK_TICKINT | SYSTICK_ENABLE;
-}
-
-static void fpu_init(void)
-{
-    scb_hw->cpacr |= M33_CPACR_CP10_BITS | M33_CPACR_CP11_BITS;
-    volatile uint32_t *fpccr = (volatile uint32_t *)(PPB_BASE + M33_FPCCR_OFFSET);
-    // PendSV restores FP registers itself; deferred saving could fault there.
-    *fpccr = (*fpccr & ~(M33_FPCCR_LSPEN_BITS | M33_FPCCR_LSPACT_BITS)) | M33_FPCCR_ASPEN_BITS;
-    __asm volatile("dsb\n isb" : : : "memory");
-}
-
-// Runs once on each core. SysTick, PendSV and their priorities exist
-// separately in each core, so each core sets up its own.
+/**
+ * @brief Initialize the calling core and enter its first scheduled context.
+ * @returns Never returns.
+ */
 __attribute__((noreturn)) static void start_this_core(void)
 {
     // Lowest priority for both kernel exceptions. A switch then never happens
@@ -419,11 +641,14 @@ __attribute__((noreturn)) static void start_this_core(void)
     panic("core %u: first context switch did not happen", arch_core());
 }
 
+/**
+ * @brief Initialize each core and start the second core and scheduler.
+ * @returns None.
+ */
 void arch_start(void)
 {
     spin_lock_claim(PICO_SPINLOCK_ID_OS1);
     spin_lock_claim(PICO_SPINLOCK_ID_OS2);
-
     // The pico-sdk wakes core 1 and has it call start_this_core() on a stack
     // of its own, which its interrupt handlers then keep using.
     multicore_launch_core1(start_this_core);

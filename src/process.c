@@ -6,90 +6,134 @@
 
 #include "kernel.h"
 
-#define PROCESS_INPUT_SIZE 32
+#define PROCESS_INPUT_SIZE 32 // Foreground input ring capacity.
+#define SESSIONS (process_state()->session_list) // Active process session array.
+#define FOREGROUND (process_state()->foreground) // Foreground session pointer.
+#define FOREGROUND_GENERATION (process_state()->foreground_generation) // Foreground visibility generation.
+#define ATTACHED (process_state()->attached) // Whether the foreground session was attached.
+#define HELP_MATCH (process_state()->help_match) // Matched help shortcut prefix.
 
+/**
+ * @brief Output-block nesting state for foreground rendering.
+ */
 enum process_output_block
 {
-    PROCESS_OUTPUT_NONE,
-    PROCESS_OUTPUT_BLOCK,
-    PROCESS_OUTPUT_LOCKED,
+    PROCESS_OUTPUT_NONE, // Process state: output none.
+    PROCESS_OUTPUT_BLOCK, // Process state: output block.
+    PROCESS_OUTPUT_LOCKED, // Process state: output locked.
 };
 
+/**
+ * @brief Mutable state for one launched process, held in shared RAM.
+ */
 struct process_session
 {
-    const struct process *process;
-    struct process_context context;
-    char *argv[CONSOLE_MAX_ARGS];
-    struct kernel_mutex input_lock;
-    uint32_t id;
-    int exit_code;
-    unsigned input_head;
-    unsigned input_tail;
-    char arguments[CONSOLE_LINE_SIZE + 1];
-    unsigned char input[PROCESS_INPUT_SIZE];
-    bool active;
-    bool finished;
-    uint8_t output_block;
-    uint8_t output_depth;
-    bool input_overflow;
+    const struct process *process; // Registered process descriptor.
+    struct process_context context; // Invocation context and argument vector.
+    char *argv[CONSOLE_MAX_ARGS]; // Argument vector for the invocation.
+    struct kernel_mutex input_lock; // Mutex guarding foreground input state.
+    uint32_t id; // Unique identifier for this object or scheduler entry.
+    unsigned input_head; // Next queued input byte to consume.
+    unsigned input_tail; // Next queued input byte to write.
+    char arguments[CONSOLE_LINE_SIZE + 1]; // Session-owned command argument storage.
+    unsigned char input[PROCESS_INPUT_SIZE]; // Foreground input ring.
+    bool active; // Whether the session or shell context is active.
+    bool finished; // Whether the process entry has returned.
+    uint8_t output_block; // Current output block mode.
+    uint8_t output_depth; // Nested output block depth.
+    bool input_overflow; // Whether queued foreground input overflowed.
 };
 
 // The running processes, the foreground one, and `attached` are guarded by the
 // console lock.
+/**
+ * @brief Console-owned process sessions and foreground state.
+ */
 struct process_registry
 {
-    struct process_session session_list[KERNEL_MAX_PROCESSES];
-    struct process_session *foreground;
-    uint32_t foreground_generation;
-    bool attached;
-    unsigned help_match;
-    struct process_context shell_context;
-    uint32_t shell_owner;
-    bool shell_active;
+    struct process_session session_list[KERNEL_MAX_PROCESSES]; // Process sessions indexed by scheduler capacity.
+    const struct process *const *apps; // Boot-time command descriptors in display order.
+    size_t app_count; // Number of registered command descriptors.
+    struct process_session *foreground; // Session currently owning console input and output.
+    uint32_t foreground_generation; // Incremented whenever foreground ownership changes.
+    bool attached; // Whether foreground ownership came from attach.
+    unsigned help_match; // Matched prefix of the foreground help shortcut.
+    struct process_context shell_context; // Context temporarily installed for a direct shell invocation.
+    uint32_t shell_owner; // Scheduler owner of the active shell context.
+    bool shell_active; // Whether a shell invocation context is installed.
 };
 
 _Static_assert(sizeof(struct process_registry) + 32 <= KERNEL_SHARED_RESERVED_SIZE, "process state must fit in reserved shared RAM");
 
+/**
+ * @brief Return the process registry in reserved shared RAM.
+ * @returns Result of the operation.
+ */
 static struct process_registry *process_state(void)
 {
     return (struct process_registry *)((uint8_t *)kernel_shared_memory(NULL) - KERNEL_SHARED_RESERVED_SIZE + 32);
 }
 
-#define sessions (process_state()->session_list)
-#define foreground (process_state()->foreground)
-#define foreground_generation (process_state()->foreground_generation)
-#define attached (process_state()->attached)
-#define help_match (process_state()->help_match)
-
-static const struct process *const processes[] = {
-    &app_attach,
-    &app_counter,
-    &app_dmesg,
-    &app_help,
-    &app_kill,
-    &app_reboot,
-    &app_run,
-    &app_shared,
-    &app_startup,
-    &app_test,
-    &app_thread,
-    &app_top,
-    &app_usbboot,
-    &app_watch,
-};
-
 static struct process_session *find_session(uint32_t id);
 
-static struct process_session *foreground_session(void)
+/**
+ * @brief Install the boot-time command registry in display order.
+ * @param apps Array of command descriptors; it must remain valid for the firmware lifetime.
+ * @param count Number of descriptors in the array.
+ * @returns True when registration succeeds before the scheduler starts.
+ */
+bool process_register(const struct process *const *apps, size_t count)
 {
-    return __atomic_load_n(&foreground, __ATOMIC_ACQUIRE);
+    if (kernel_started() || (count && !apps))
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < count; i++)
+    {
+        if (!apps[i] || !apps[i]->name || !apps[i]->name[0] || !apps[i]->entry)
+        {
+            return false;
+        }
+
+        for (size_t j = 0; j < i; j++)
+        {
+            if (strcmp(apps[i]->name, apps[j]->name) == 0)
+            {
+                return false;
+            }
+        }
+    }
+
+    struct process_registry *state = process_state();
+    state->apps = apps;
+    state->app_count = count;
+    return true;
 }
 
+/**
+ * @brief Atomically read the foreground session pointer.
+ * @returns Result of the operation.
+ */
+static struct process_session *foreground_session(void)
+{
+    return __atomic_load_n(&FOREGROUND, __ATOMIC_ACQUIRE);
+}
+
+/**
+ * @brief Check whether a session is currently foreground.
+ * @param session Process session to update.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 static bool output_visible(const struct process_session *session)
 {
     return session && foreground_session() == session;
 }
 
+/**
+ * @brief Resolve the calling process or shell invocation context.
+ * @returns Result of the operation.
+ */
 static struct process_context *current_context(void)
 {
     uint32_t id = process_current_id();
@@ -108,65 +152,245 @@ static struct process_context *current_context(void)
     return NULL;
 }
 
-bool process_exit_code(uint32_t id, int *code)
-{
-    if (!code)
-    {
-        return false;
-    }
-
-    struct process_registry *state = process_state();
-    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
-    {
-        if (state->session_list[i].id == id && state->session_list[i].finished)
-        {
-            *code = state->session_list[i].exit_code;
-            return true;
-        }
-    }
-
-    return false;
-}
-
+/**
+ * @brief Change foreground ownership and advance the visibility generation.
+ * @param session Process session to update.
+ * @returns None.
+ */
 static void set_foreground(struct process_session *session)
 {
     if (foreground_session() != session)
     {
-        __atomic_store_n(&foreground, session, __ATOMIC_RELEASE);
-        foreground_generation++;
+        __atomic_store_n(&FOREGROUND, session, __ATOMIC_RELEASE);
+        FOREGROUND_GENERATION++;
     }
 }
 
+/**
+ * @brief Find a registered process descriptor by command name.
+ * @param name Command or execution-context name.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
 static const struct process *find_process(const char *name)
 {
-    for (size_t i = 0; i < sizeof processes / sizeof processes[0]; i++)
+    const struct process_registry *state = process_state();
+    for (size_t i = 0; i < state->app_count; i++)
     {
-        if (strcmp(processes[i]->name, name) == 0)
+        if (strcmp(state->apps[i]->name, name) == 0)
         {
-            return processes[i];
+            return state->apps[i];
         }
     }
 
     return NULL;
 }
 
+/**
+ * @brief Find the active process session for a scheduler ID.
+ * @param id Object or scheduler identifier.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
+static struct process_session *find_session(uint32_t id)
+{
+    if (!id)
+    {
+        return NULL;
+    }
+
+    struct process_registry *state = process_state();
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
+    {
+        if (state->session_list[i].active && state->session_list[i].id == id)
+        {
+            return &state->session_list[i];
+        }
+    }
+
+    return NULL;
+}
+
+/**
+ * @brief Route output through the foreground or shell console context.
+ * @param session Process session to update.
+ * @param text NUL-terminated text.
+ * @returns None.
+ */
+static void write_session_text(struct process_session *session, const char *text)
+{
+    if (!session)
+    {
+        // A shell process that the console thread is running directly. That
+        // thread holds the console lock already.
+        console_write(text);
+        return;
+    }
+
+    if (session->output_block == PROCESS_OUTPUT_LOCKED)
+    {
+        if (output_visible(session))
+        {
+            console_write(text);
+        }
+
+        return;
+    }
+
+    if (!output_visible(session))
+    {
+        return;
+    }
+
+    console_lock();
+    if (!output_visible(session))
+    {
+        console_unlock();
+        return;
+    }
+
+    if (session->output_block == PROCESS_OUTPUT_BLOCK)
+    {
+        session->output_block = PROCESS_OUTPUT_LOCKED;
+        console_write(text);
+        return;
+    }
+
+    console_write(text);
+    console_unlock();
+}
+
+/**
+ * @brief Copy app arguments into session-owned RAM.
+ * @param session Process session to update.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+static bool copy_arguments(struct process_session *session, int argc, char **argv)
+{
+    size_t used = 0;
+    for (int i = 0; i < argc; i++)
+    {
+        size_t length = strlen(argv[i]);
+        if (used + length + 1 > sizeof session->arguments)
+        {
+            return false;
+        }
+
+        session->argv[i] = session->arguments + used;
+        memcpy(session->arguments + used, argv[i], length + 1);
+        used += length + 1;
+    }
+
+    return true;
+}
+
+/**
+ * @brief Wait for the published PID, execute an app entry, and run its cleanup hook.
+ * @param arg Opaque entry argument.
+ * @returns None.
+ */
+static void process_entry(void *arg)
+{
+    struct process_session *session = arg;
+    while (!__atomic_load_n(&session->id, __ATOMIC_ACQUIRE))
+    {
+        thread_yield();
+    }
+
+    // char arguments[CONSOLE_LINE_SIZE + sizeof "args "];
+    // process_format_args(session->context.argc, session->context.argv, arguments, sizeof arguments);
+    // kernel_message("process", SEVERITY_NORMAL, "started %s (pid %lu) with %s",
+    //                session->process->name, (unsigned long)process_current_id(), arguments);
+    session->process->entry(session->context.argc, session->context.argv);
+    if (session->process->cleanup)
+    {
+        session->process->cleanup();
+    }
+
+    session->finished = true;
+}
+
+/**
+ * @brief Queue one foreground key and flag input overflow.
+ * @param session Process session to update.
+ * @param character Input character or key code.
+ * @returns None.
+ */
+static void queue_character(struct process_session *session, int character)
+{
+    kernel_mutex_lock(&session->input_lock);
+    unsigned next = (session->input_tail + 1) % PROCESS_INPUT_SIZE;
+    if (next == session->input_head)
+    {
+        session->input_overflow = true;
+    }
+
+    else
+    {
+        session->input[session->input_tail] = (unsigned char)character;
+        session->input_tail = next;
+    }
+
+    kernel_mutex_unlock(&session->input_lock);
+}
+
+/**
+ * @brief Deliver any partially matched help shortcut to the foreground process.
+ * @param session Process session to update.
+ * @returns None.
+ */
+static void flush_help(struct process_session *session)
+{
+    static const char word[] = "help";
+    for (unsigned i = 0; i < HELP_MATCH; i++)
+    {
+        queue_character(session, word[i]);
+    }
+
+    HELP_MATCH = 0;
+}
+
+/**
+ * @brief Check whether a command has an executable entry.
+ * @param name Command or execution-context name.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_known(const char *name)
 {
     const struct process *process = find_process(name);
     return process && process->entry;
 }
 
+/**
+ * @brief Check whether a command runs directly in the console.
+ * @param name Command or execution-context name.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_shell(const char *name)
 {
     const struct process *process = find_process(name);
     return process && process->entry && process->shell;
 }
 
+/**
+ * @brief Return a command name in registry order, or NULL after the last command.
+ * @param index Zero-based index.
+ * @returns Matching pointer, or NULL when unavailable.
+ */
 const char *process_name_at(unsigned index)
 {
-    return index < sizeof processes / sizeof processes[0] ? processes[index]->name : NULL;
+    const struct process_registry *state = process_state();
+    return index < state->app_count ? state->apps[index]->name : NULL;
 }
 
+/**
+ * @brief Invoke a registered entry in the calling process without allocating another PID.
+ * @param name Command or execution-context name.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @param result Optional destination for an invocation result.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_invoke(const char *name, int argc, char **argv, int *result)
 {
     const struct process *process = find_process(name);
@@ -207,15 +431,25 @@ bool process_invoke(const char *name, int argc, char **argv, int *result)
     return true;
 }
 
+/**
+ * @brief List all active command names and their help text.
+ * @returns None.
+ */
 void process_help(void)
 {
+    const struct process_registry *state = process_state();
     console_write("Available processes:\n");
-    for (size_t i = 0; i < sizeof processes / sizeof processes[0]; i++)
+    for (size_t i = 0; i < state->app_count; i++)
     {
-        console_printf("  %-8s %s\n", processes[i]->name, processes[i]->help);
+        console_printf("  %-8s %s\n", state->apps[i]->name, state->apps[i]->help);
     }
 }
 
+/**
+ * @brief Describe a registered command and print its usage.
+ * @param name Command or execution-context name.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_describe(const char *name)
 {
     const struct process *process = find_process(name);
@@ -243,26 +477,13 @@ bool process_describe(const char *name)
     return true;
 }
 
-// The running process whose thread has this ID, or NULL.
-static struct process_session *find_session(uint32_t id)
-{
-    if (!id)
-    {
-        return NULL;
-    }
-
-    struct process_registry *state = process_state();
-    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
-    {
-        if (state->session_list[i].active && state->session_list[i].id == id)
-        {
-            return &state->session_list[i];
-        }
-    }
-
-    return NULL;
-}
-
+/**
+ * @brief Copy the original command line of an active process.
+ * @param id Object or scheduler identifier.
+ * @param text NUL-terminated text.
+ * @param size Size in bytes.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_command_line(uint32_t id, char *text, size_t size)
 {
     const struct process_session *session = find_session(id);
@@ -288,6 +509,12 @@ bool process_command_line(uint32_t id, char *text, size_t size)
     return true;
 }
 
+/**
+ * @brief Parse a nonnegative decimal integer with overflow checking.
+ * @param text NUL-terminated text.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_parse_int(const char *text, uint32_t *id)
 {
     uint32_t value = 0;
@@ -316,6 +543,13 @@ bool process_parse_int(const char *text, uint32_t *id)
     return true;
 }
 
+/**
+ * @brief Consume an optional leading --stack argument and validate its size.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @param stack_size Stack size in bytes.
+ * @returns Number of consumed arguments, zero when absent, or -1 when invalid.
+ */
 int process_stack_args(int argc, char **argv, size_t *stack_size)
 {
     if (!argc || strcmp(argv[0], "--stack") != 0)
@@ -360,50 +594,10 @@ int process_stack_args(int argc, char **argv, size_t *stack_size)
     return 2;
 }
 
-// Print for a process. Background output never takes the console lock.
-static void write_session_text(struct process_session *session, const char *text)
-{
-    if (!session)
-    {
-        // A shell process that the console thread is running directly. That
-        // thread holds the console lock already.
-        console_write(text);
-        return;
-    }
-
-    if (session->output_block == PROCESS_OUTPUT_LOCKED)
-    {
-        if (output_visible(session))
-        {
-            console_write(text);
-        }
-
-        return;
-    }
-
-    if (!output_visible(session))
-    {
-        return;
-    }
-
-    console_lock();
-    if (!output_visible(session))
-    {
-        console_unlock();
-        return;
-    }
-
-    if (session->output_block == PROCESS_OUTPUT_BLOCK)
-    {
-        session->output_block = PROCESS_OUTPUT_LOCKED;
-        console_write(text);
-        return;
-    }
-
-    console_write(text);
-    console_unlock();
-}
-
+/**
+ * @brief Begin a nested, atomic foreground output block.
+ * @returns None.
+ */
 void process_print_begin(void)
 {
     struct process_context *context = current_context();
@@ -434,6 +628,10 @@ void process_print_begin(void)
     }
 }
 
+/**
+ * @brief End one nested foreground output block.
+ * @returns None.
+ */
 void process_print_end(void)
 {
     struct process_context *context = current_context();
@@ -454,6 +652,13 @@ void process_print_end(void)
     }
 }
 
+/**
+ * @brief Write a kernel message under the current process or shell command name.
+ * @param severity Severity of the message.
+ * @param format printf-style format string.
+ * @param ... Values for the format string.
+ * @returns None.
+ */
 void process_message(enum severity severity, const char *format, ...)
 {
     struct process_context *context = current_context();
@@ -465,6 +670,11 @@ void process_message(enum severity severity, const char *format, ...)
     va_end(args);
 }
 
+/**
+ * @brief Print text when the calling process is visible or runs in the console.
+ * @param text NUL-terminated text.
+ * @returns None.
+ */
 void process_print(const char *text)
 {
     struct process_context *context = current_context();
@@ -476,6 +686,11 @@ void process_print(const char *text)
     write_session_text(context ? context->session : NULL, text);
 }
 
+/**
+ * @brief Check foreground visibility and optionally return its generation.
+ * @param generation Optional visibility generation output.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_visible(uint32_t *generation)
 {
     struct process_context *context = current_context();
@@ -483,23 +698,29 @@ bool process_visible(uint32_t *generation)
     {
         if (generation)
         {
-            *generation = foreground_generation;
+            *generation = FOREGROUND_GENERATION;
         }
 
         return true;
     }
 
     console_lock();
-    bool visible = foreground == context->session;
+    bool visible = FOREGROUND == context->session;
     if (generation)
     {
-        *generation = foreground_generation;
+        *generation = FOREGROUND_GENERATION;
     }
 
     console_unlock();
     return visible;
 }
 
+/**
+ * @brief Format and print process output only when it is visible.
+ * @param format printf-style format string.
+ * @param ... Values for the format string.
+ * @returns None.
+ */
 void process_printf(const char *format, ...)
 {
     struct process_context *context = current_context();
@@ -528,6 +749,10 @@ void process_printf(const char *format, ...)
     write_session_text(session, text);
 }
 
+/**
+ * @brief Read a queued foreground key, or report empty or overflowed input.
+ * @returns Key code, -1 when empty, or -2 when input overflowed.
+ */
 int process_getchar(void)
 {
     struct process_context *context = current_context();
@@ -556,41 +781,44 @@ int process_getchar(void)
     return character;
 }
 
+/**
+ * @brief Sleep in the scheduler without busy-waiting in the SDK.
+ * @param milliseconds Milliseconds supplied by the caller.
+ * @returns None.
+ */
 void process_sleep(uint32_t milliseconds)
 {
     thread_sleep(milliseconds);
 }
 
+/**
+ * @brief Return the current app session ID, or zero for shell context.
+ * @returns Current app session ID, or zero in direct shell context.
+ */
 uint32_t process_id(void)
 {
     struct process_context *context = current_context();
     return context && context->session ? context->session->id : 0;
 }
 
+/**
+ * @brief Check whether an ID identifies a kernel idle thread.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_is_idle(uint32_t id)
 {
     return kernel_is_idle(id);
 }
 
-static bool copy_arguments(struct process_session *session, int argc, char **argv)
-{
-    size_t used = 0;
-    for (int i = 0; i < argc; i++)
-    {
-        size_t length = strlen(argv[i]);
-        if (used + length + 1 > sizeof session->arguments)
-        {
-            return false;
-        }
-
-        session->argv[i] = session->arguments + used;
-        memcpy(session->arguments + used, argv[i], length + 1);
-        used += length + 1;
-    }
-
-    return true;
-}
-
+/**
+ * @brief Format process arguments for logs or console output.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @param text NUL-terminated text.
+ * @param size Size in bytes.
+ * @returns None.
+ */
 void process_format_args(int argc, char **argv, char *text, size_t size)
 {
     if (!size)
@@ -623,32 +851,30 @@ void process_format_args(int argc, char **argv, char *text, size_t size)
     }
 }
 
-static void process_entry(void *arg)
-{
-    struct process_session *session = arg;
-    while (!__atomic_load_n(&session->id, __ATOMIC_ACQUIRE))
-    {
-        thread_yield();
-    }
-
-    // char arguments[CONSOLE_LINE_SIZE + sizeof "args "];
-    // process_format_args(session->context.argc, session->context.argv, arguments, sizeof arguments);
-    // kernel_message("process", SEVERITY_NORMAL, "started %s (pid %lu) with %s",
-    //                session->process->name, (unsigned long)process_current_id(), arguments);
-    session->exit_code = session->process->entry(session->context.argc, session->context.argv);
-    if (session->process->cleanup)
-    {
-        session->process->cleanup();
-    }
-
-    session->finished = true;
-}
-
+/**
+ * @brief Launch a registered process with its default stack size.
+ * @param name Command or execution-context name.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @param is_foreground Is foreground supplied by the caller.
+ * @param from_console Whether the caller is the console and may print failures.
+ * @returns Result of the operation.
+ */
 uint32_t process_launch(const char *name, int argc, char **argv, bool is_foreground, bool from_console)
 {
     return process_launch_sized(name, argc, argv, is_foreground, from_console, 0);
 }
 
+/**
+ * @brief Launch a process with copied arguments and an optional stack override.
+ * @param name Command or execution-context name.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @param is_foreground Is foreground supplied by the caller.
+ * @param from_console Whether the caller is the console and may print failures.
+ * @param stack_size Stack size in bytes.
+ * @returns Result of the operation.
+ */
 uint32_t process_launch_sized(const char *name, int argc, char **argv, bool is_foreground, bool from_console, size_t stack_size)
 {
     if (argc < 1 || (is_foreground && !from_console))
@@ -681,7 +907,7 @@ uint32_t process_launch_sized(const char *name, int argc, char **argv, bool is_f
     {
         for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
         {
-            struct process_session *session = &sessions[i];
+            struct process_session *session = &SESSIONS[i];
             if (session->active && session->process == process)
             {
                 if (process_exists(session->id))
@@ -694,7 +920,7 @@ uint32_t process_launch_sized(const char *name, int argc, char **argv, bool is_f
                     return 0;
                 }
 
-                if (foreground == session)
+                if (FOREGROUND == session)
                 {
                     set_foreground(NULL);
                 }
@@ -730,7 +956,7 @@ uint32_t process_launch_sized(const char *name, int argc, char **argv, bool is_f
 
     for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
-        struct process_session *session = &sessions[i];
+        struct process_session *session = &SESSIONS[i];
         if (session->active)
         {
             continue;
@@ -774,8 +1000,8 @@ uint32_t process_launch_sized(const char *name, int argc, char **argv, bool is_f
         if (is_foreground)
         {
             set_foreground(session);
-            attached = false;
-            help_match = 0;
+            ATTACHED = false;
+            HELP_MATCH = 0;
         }
 
         return session->id;
@@ -789,6 +1015,12 @@ uint32_t process_launch_sized(const char *name, int argc, char **argv, bool is_f
     return 0;
 }
 
+/**
+ * @brief Dispatch a console command to a shell or foreground process.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_command(int argc, char **argv)
 {
     const struct process *process = find_process(argv[0]);
@@ -849,40 +1081,20 @@ bool process_command(int argc, char **argv)
     return true;
 }
 
-static void queue_character(struct process_session *session, int character)
-{
-    kernel_mutex_lock(&session->input_lock);
-    unsigned next = (session->input_tail + 1) % PROCESS_INPUT_SIZE;
-    if (next == session->input_head)
-    {
-        session->input_overflow = true;
-    }
-
-    else
-    {
-        session->input[session->input_tail] = (unsigned char)character;
-        session->input_tail = next;
-    }
-
-    kernel_mutex_unlock(&session->input_lock);
-}
-
-static void flush_help(struct process_session *session)
-{
-    static const char word[] = "help";
-    for (unsigned i = 0; i < help_match; i++)
-    {
-        queue_character(session, word[i]);
-    }
-
-    help_match = 0;
-}
-
+/**
+ * @brief Return whether a process currently owns foreground input.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_foreground_running(void)
 {
-    return foreground != NULL;
+    return FOREGROUND != NULL;
 }
 
+/**
+ * @brief Bring a background process to the foreground.
+ * @param id Object or scheduler identifier.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_attach(uint32_t id)
 {
     struct process_session *session = find_session(id);
@@ -892,26 +1104,31 @@ bool process_attach(uint32_t id)
     }
 
     set_foreground(session);
-    attached = true;
-    help_match = 0;
+    ATTACHED = true;
+    HELP_MATCH = 0;
     return true;
 }
 
+/**
+ * @brief Route a key to the foreground process or handle cancellation and detachment.
+ * @param character Input character or key code.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
 bool process_input(int character)
 {
-    if (!foreground)
+    if (!FOREGROUND)
     {
         return false;
     }
 
-    struct process_session *session = foreground;
+    struct process_session *session = FOREGROUND;
 
     if (character == 0x03)
     {
         flush_help(session);
         console_write("^C\n");
 
-        if (attached)
+        if (ATTACHED)
         {
             set_foreground(NULL);
             return true;
@@ -951,24 +1168,28 @@ bool process_input(int character)
     return true;
 }
 
+/**
+ * @brief Reclaim completed sessions and restore the console prompt as needed.
+ * @returns None.
+ */
 void process_poll(void)
 {
     for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
-        struct process_session *session = &sessions[i];
+        struct process_session *session = &SESSIONS[i];
         if (!session->active)
         {
             continue;
         }
 
-        if (session->finished && session == foreground)
+        if (session->finished && session == FOREGROUND)
         {
             set_foreground(NULL);
         }
 
-        if (!thread_exists(session->id))
+        if (!process_exists(session->id))
         {
-            if (session == foreground)
+            if (session == FOREGROUND)
             {
                 set_foreground(NULL);
             }

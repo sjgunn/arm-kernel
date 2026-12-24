@@ -126,6 +126,18 @@ void arch_usbboot(void)
     abort();
 }
 
+int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
+{
+    (void)period;
+    (void)token;
+    return 1;
+}
+
+void arch_alarm_cancel(int32_t id)
+{
+    (void)id;
+}
+
 uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
 {
     (void)n;
@@ -139,7 +151,7 @@ uint32_t arch_lock(void)
 {
     if (checking_fault_order && console_head != console_tail)
     {
-        assert(threads[1].state != THREAD_UNUSED);
+        assert(threads[1].state != PROCESS_UNUSED);
     }
 
     return 0;
@@ -167,7 +179,7 @@ static void entry(void *arg)
 
 static struct thread *thread_by_id(uint32_t id)
 {
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
         if (threads[i].id == id)
         {
@@ -275,7 +287,7 @@ int main(void)
     assert(strstr(fault.text, "; Segmentation Fault"));
     assert(fault.text[strlen(fault.text) - 1] != '\n');
     assert(console_output[(console_tail + sizeof console_output - 1) % sizeof console_output] == '\n');
-    assert(b->state == THREAD_UNUSED && !process_exists(second) && switches == 1);
+    assert(b->state == PROCESS_UNUSED && !process_exists(second) && switches == 1);
     kernel_current[0] = NULL;
     assert(!process_kill(second));
     kernel_heap_info(&heap);
@@ -293,7 +305,7 @@ int main(void)
         static const char *reason[] = {"Stack Overflow", "Divide by Zero", "Stack Overflow", "Segmentation Fault", NULL, "Stack Overflow", NULL};
         uint32_t address = i == 5 ? (uintptr_t)t->arena + 8 : 0;
         assert(kernel_process_fault_details(cfsr[i], address, 0, kind[i]));
-        assert(t->state == THREAD_UNUSED && !process_exists(id));
+        assert(t->state == PROCESS_UNUSED && !process_exists(id));
         assert(kernel_message_read(&position, &fault));
         if (reason[i])
         {
@@ -321,7 +333,7 @@ int main(void)
     kernel_current[0] = overflowed;
     uint64_t overflow_position = dmesg_end;
     kernel_pick_next();
-    assert(overflowed->state == THREAD_UNUSED && !process_exists(overflow));
+    assert(overflowed->state == PROCESS_UNUSED && !process_exists(overflow));
     assert(kernel_message_read(&overflow_position, &fault));
     assert(strstr(fault.text, "; Stack Overflow"));
     kernel_current[0] = NULL;
@@ -425,12 +437,12 @@ int main(void)
     kernel_current[0] = second_worker;
     owner->on_core = false;
     assert(process_kill(parent));
-    assert(second_worker->state == THREAD_EXITING);
+    assert(second_worker->state == PROCESS_EXITING);
     kernel_current[0] = NULL;
     kernel_heap_info(&heap);
     assert(owner->arena_owned);
     second_worker->on_core = false;
-    second_worker->state = THREAD_UNUSED;
+    second_worker->state = PROCESS_UNUSED;
     kernel_heap_info(&heap);
     assert(!owner->arena_owned);
     puts("arena tests passed");

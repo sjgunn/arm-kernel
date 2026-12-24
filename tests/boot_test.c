@@ -21,7 +21,41 @@ static jmp_buf boot;
 static bool stdio_started;
 static bool heap_checked;
 static bool console_created;
+static bool registered;
 static const char *names[16] = {"alpha", "beta", NULL};
+
+static int app_entry(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return 0;
+}
+
+#define TEST_APP(command) const struct process app_##command = {.name = #command, .entry = app_entry}
+TEST_APP(attach);
+TEST_APP(counter);
+TEST_APP(dmesg);
+TEST_APP(help);
+TEST_APP(kill);
+TEST_APP(reboot);
+TEST_APP(run);
+TEST_APP(shared);
+TEST_APP(startup);
+TEST_APP(test);
+TEST_APP(thread);
+TEST_APP(top);
+TEST_APP(usbboot);
+TEST_APP(watch);
+TEST_APP(blink);
+#undef TEST_APP
+
+bool process_register(const struct process *const *apps, size_t count)
+{
+    assert(stdio_started && !registered && !console_created);
+    assert(count == 15 && strcmp(apps[0]->name, "attach") == 0 && strcmp(apps[14]->name, "blink") == 0);
+    registered = true;
+    return true;
+}
 
 const char *process_name_at(unsigned index)
 {
@@ -85,7 +119,7 @@ uint32_t kernel_service_create(const char *name, process_entry_t entry, void *ar
 
 void kernel_start(void)
 {
-    assert(stdio_started && heap_checked && console_created && count == 16);
+    assert(stdio_started && registered && heap_checked && console_created && count == 17);
     longjmp(boot, 1);
 }
 
@@ -126,8 +160,9 @@ int main(void)
 
     struct heap_info heap = {.size = 262144, .stacks = 2048, .arena_size = 8192, .arena_bytes = 8192, .shared_size = 4096};
     boot_messages(&cpu, &heap);
-    assert(count == 16);
-    assert(strcmp(text("kernel", 0), "MTech MCU Kernel Version 1.01") == 0);
+    assert(count == 17);
+    assert(strcmp(text("kernel", 0), "PICO MCU Kernel Version 1.01") == 0);
+    assert(strcmp(text("kernel", 1), "Credit: Scott Gunn, https://github.com/sjgunn/arm-kernel") == 0);
     assert(strcmp(text("cpu", 0), "RP2350 2x Cortex-M33 @ 350 MHz") == 0);
     assert(strcmp(text("cpu", 1), "Serial E660123456789ABC") == 0);
     assert(strcmp(text("cpu", 2), "Board pico2; ARMv8-M Mainline; hardware FPU present") == 0);
@@ -185,12 +220,13 @@ int main(void)
     stdio_started = false;
     heap_checked = false;
     console_created = false;
+    registered = false;
     if (setjmp(boot) == 0)
     {
         firmware_main();
     }
 
-    assert(stdio_started && heap_checked && console_created && count == 16);
+    assert(stdio_started && registered && heap_checked && console_created && count == 17);
 
     static const char *long_names[] = {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccc",

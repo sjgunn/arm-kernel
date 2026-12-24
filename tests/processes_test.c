@@ -59,7 +59,7 @@ static void unlock(void)
     locks--;
 }
 
-bool thread_create_sized_id(const char *name, thread_entry_t entry, void *arg, size_t size, uint32_t *id)
+bool create_test_process(const char *name, process_entry_t entry, void *arg, size_t size, uint32_t *id)
 {
     (void)name;
     if (next_id == 99)
@@ -75,13 +75,13 @@ bool thread_create_sized_id(const char *name, thread_entry_t entry, void *arg, s
     return true;
 }
 
-bool thread_create_sized_id_reserve(const char *name, thread_entry_t entry, void *arg, size_t size, uint32_t *id, unsigned reserve)
+bool create_test_process_reserved(const char *name, process_entry_t entry, void *arg, size_t size, uint32_t *id, unsigned reserve)
 {
     (void)reserve;
-    return thread_create_sized_id(name, entry, arg, size, id);
+    return create_test_process(name, entry, arg, size, id);
 }
 
-bool thread_kill(uint32_t id)
+bool process_kill(uint32_t id)
 {
     if (id >= 100 || !alive[id])
     {
@@ -92,7 +92,7 @@ bool thread_kill(uint32_t id)
     return true;
 }
 
-bool thread_cancel(uint32_t id)
+bool process_cancel(uint32_t id)
 {
     if (id >= 100 || !alive[id])
     {
@@ -103,22 +103,22 @@ bool thread_cancel(uint32_t id)
     return true;
 }
 
-bool thread_cancelled(void)
+bool process_cancelled(void)
 {
     return current_id < 100 && cancelled[current_id];
 }
 
-bool thread_cancel_requested(uint32_t id)
+bool process_cancel_requested(uint32_t id)
 {
     return id < 100 && cancelled[id];
 }
 
-bool thread_is_idle(uint32_t id)
+bool kernel_is_idle(uint32_t id)
 {
     return id == 2 || id == 3;
 }
 
-bool thread_exists(uint32_t id)
+bool process_exists(uint32_t id)
 {
     return id < 100 && alive[id];
 }
@@ -168,7 +168,7 @@ bool kernel_semaphore_try_wait(struct kernel_semaphore *semaphore)
 
 bool kernel_semaphore_wait_cancelable(struct kernel_semaphore *semaphore)
 {
-    if (thread_cancelled())
+    if (process_cancelled())
     {
         return false;
     }
@@ -239,37 +239,31 @@ void kernel_free(void *memory)
 
 void kernel_heap_info(struct heap_info *heap)
 {
-    *heap = (struct heap_info){.size = 10000, .used = 1234, .stacks = 512, .peak = 2345, .quarantined = 128};
+    *heap = (struct heap_info){.size = 10000, .used = 1234, .stacks = 512, .peak = 2345};
 }
 
-unsigned kernel_thread_info(struct thread_info *info, unsigned max)
+unsigned kernel_process_info(struct process_info *info, unsigned max)
 {
     if (max < 3)
     {
         return 0;
     }
 
-    info[0] = (struct thread_info){.id = 1, .name = "console", .state = THREAD_READY, .running = true, .core = 0, .cpu_us = 123456, .stack_size = 2048, .stack_peak = 800};
-    info[1] = (struct thread_info){.id = 2, .name = "worker", .state = THREAD_SLEEPING, .core = -1, .cpu_us = 222222, .stack_size = 512, .stack_peak = 132, .heap_bytes = 44};
+    info[0] = (struct process_info){.id = 1, .name = "console", .state = PROCESS_READY, .running = true, .core = 0, .cpu_us = 123456, .stack_size = 2048, .stack_peak = 800};
+    info[1] = (struct process_info){.id = 2, .name = "worker", .state = PROCESS_SLEEPING, .core = -1, .cpu_us = 222222, .stack_size = 512, .stack_peak = 132, .heap_bytes = 44};
     if (!current_id)
     {
         return 2;
     }
 
     // The app taking the snapshot, so that its command line can be looked up
-    info[2] = (struct thread_info){.id = current_id, .name = "top", .state = THREAD_READY, .running = true, .core = 1, .cpu_us = 5000, .stack_size = 4096, .stack_peak = 1500};
+    info[2] = (struct process_info){.id = current_id, .name = "top", .state = PROCESS_READY, .running = true, .core = 1, .cpu_us = 5000, .stack_size = 4096, .stack_peak = 1500};
     return 3;
 }
 
 void kernel_cpu_info(struct cpu_info *cpu)
 {
     *cpu = (struct cpu_info){.chip = "RP2040", .core = "Cortex-M0+", .board = "pico", .serial = "E660C0D1C7921E28", .clock_hz = 125000000, .cores = 2};
-}
-
-// Core 0 is idle for half of the ticks, core 1 for all of them
-uint32_t kernel_idle_ticks(unsigned core)
-{
-    return core ? ticks : ticks / 2;
 }
 
 static void shell_echo(struct console *console, int argc, char **argv)
@@ -472,7 +466,7 @@ int main(void)
     assert(strstr(output, "CPU0 [||||||||||||||||||||                    ]  50%\n"));
     assert(strstr(output, "CPU1 [                                        ]   0%\n"));
     // 1234 of 10000 bytes: 12%, which is 5 of the bar's 40 places
-    assert(strstr(output, "Mem  [|||||                                   ]  12%  1234 / 10000 bytes, 512 in stacks, 128 quarantined\n"));
+    assert(strstr(output, "Mem  [|||||                                   ]  12%  1234 / 10000 bytes, 512 in stacks\n"));
     assert(!strstr(output, "2345")); // the peak is no longer shown
     assert(strstr(output, "------+----------+------+------+-------------+-------------+--------+----------------\n"));
     assert(strstr(output, "    1 | running  |    0 |"));

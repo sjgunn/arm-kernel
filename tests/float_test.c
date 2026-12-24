@@ -9,7 +9,7 @@
 #undef main
 
 static struct thread fake_threads[FLOAT_WORKERS];
-static thread_entry_t entries[FLOAT_WORKERS];
+static process_entry_t entries[FLOAT_WORKERS];
 static void *arguments[FLOAT_WORKERS];
 static unsigned created, max_workers = FLOAT_WORKERS;
 static uint32_t current = 1;
@@ -35,15 +35,12 @@ uint32_t thread_current_id(void)
     return current;
 }
 
-bool thread_exists(uint32_t id)
+bool process_exists(uint32_t id)
 {
     return id == 1 && parent_alive;
 }
 
-bool thread_cancelled(void)
-{
-    return cancelled;
-}
+
 
 bool process_cancelled(void)
 {
@@ -61,12 +58,12 @@ void thread_yield(void)
 {
 }
 
-struct thread *thread_create_sized(const char *name, thread_entry_t entry, void *arg, size_t size)
+uint32_t thread_spawn(const char *name, process_entry_t entry, void *arg, size_t size)
 {
     assert(name && size == FLOAT_WORKER_STACK);
     if (created == max_workers)
     {
-        return NULL;
+        return 0;
     }
 
     struct thread *thread = &fake_threads[created];
@@ -74,7 +71,7 @@ struct thread *thread_create_sized(const char *name, thread_entry_t entry, void 
     entries[created] = entry;
     arguments[created] = arg;
     created++;
-    return thread;
+    return thread->id;
 }
 
 void thread_sleep(uint32_t ms)

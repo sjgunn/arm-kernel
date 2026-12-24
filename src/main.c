@@ -5,9 +5,32 @@
 
 #include <string.h>
 
-#define BOOT_APP_LINE_WIDTH 128
-#define BOOT_APP_TEXT_WIDTH (BOOT_APP_LINE_WIDTH - (sizeof("[4294967.295] console: ") - 1))
+#define BOOT_APP_LINE_WIDTH 128 // Boot app line width.
+#define BOOT_APP_TEXT_WIDTH (BOOT_APP_LINE_WIDTH - (sizeof("[4294967.295] console: ") - 1)) // Boot app text width.
 
+static const struct process *const processes[] = {
+    &app_attach,
+    &app_counter,
+    &app_dmesg,
+    &app_help,
+    &app_kill,
+    &app_reboot,
+    &app_run,
+    &app_shared,
+    &app_startup,
+    &app_test,
+    &app_thread,
+    &app_top,
+    &app_usbboot,
+    &app_watch,
+    &app_blink,
+}; // Processes to register.
+
+/**
+ * @brief Translate the watchdog reset reason into a readable label.
+ * @param cpu Processor information snapshot.
+ * @returns Result of the operation.
+ */
 static const char *get_watchdog_reason(const struct cpu_info *cpu)
 {
     switch (cpu->reset_reason)
@@ -29,6 +52,10 @@ static const char *get_watchdog_reason(const struct cpu_info *cpu)
     }
 }
 
+/**
+ * @brief Log registered application names in display order without exceeding the terminal width.
+ * @returns None.
+ */
 static void boot_apps(void)
 {
     static const char prefix[] = "Applications; ";
@@ -87,6 +114,12 @@ static void boot_apps(void)
     kernel_message("console", SEVERITY_NORMAL, "%s", line);
 }
 
+/**
+ * @brief Write the boot diagnostics to the kernel message ring.
+ * @param cpu Processor information snapshot.
+ * @param heap Heap base address or heap snapshot.
+ * @returns None.
+ */
 static void boot_messages(const struct cpu_info *cpu, const struct heap_info *heap)
 {
     const char *reason = get_watchdog_reason(cpu);
@@ -97,7 +130,8 @@ static void boot_messages(const struct cpu_info *cpu, const struct heap_info *he
         "disabled";
 #endif
 
-    kernel_message("kernel", SEVERITY_NORMAL, "MTech MCU Kernel Version 1.01");
+    kernel_message("kernel", SEVERITY_NORMAL, "PICO MCU Kernel Version 1.01");
+    kernel_message("kernel", SEVERITY_NORMAL, "Credit: Scott Gunn, https://github.com/sjgunn/arm-kernel");
     kernel_message("cpu", SEVERITY_NORMAL, "%s %ux %s @ %lu MHz", cpu->chip, cpu->cores, cpu->core, (unsigned long)(cpu->clock_hz / 1000000));
     kernel_message("cpu", SEVERITY_NORMAL, "Serial %s", cpu->serial);
     kernel_message("cpu", SEVERITY_NORMAL, "Board %s; %s; hardware FPU %s", cpu->board, cpu->architecture, cpu->fpu ? "present" : "absent");
@@ -116,11 +150,20 @@ static void boot_messages(const struct cpu_info *cpu, const struct heap_info *he
     boot_apps();
 }
 
+/**
+ * @brief Initialize the board, create the trusted console service, and start the scheduler.
+ * @returns Never returns while the scheduler is running.
+ */
 int main(void)
 {
     struct cpu_info cpu;
     kernel_cpu_info(&cpu); // capture the reset and watchdog scratch registers before stdio starts
     stdio_init_all();
+
+    if (!process_register(processes, sizeof processes / sizeof processes[0]))
+    {
+        panic("could not register processes");
+    }
 
     if (!kernel_service_create("console", console_thread, NULL, 2048))
     {

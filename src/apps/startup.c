@@ -98,15 +98,15 @@ static int main(int argc, char **argv)
         {
             if (!process_parse_int(argv[2], &index) || index >= STARTUP_MAX_ENTRIES)
             {
-                process_printf("startup: Arg2=%s invalid index: %lu\n", argv[2], index);
+                process_printf("startup: Arg2=%s invalid index: %lu\n", argv[2], (unsigned long)index);
                 return status(STARTUP_INVALID);
             }
 
             enum startup_status result = strcmp(argv[1], "delete") == 0 ? startup_delete(index) : startup_enable(index, strcmp(argv[1], "enable") == 0);
             if (result == STARTUP_OK)
             {
-                process_printf("startup: index %lu %s\n", index, strcmp(argv[1], "delete") == 0 ? "deleted" : strcmp(argv[1], "enable") == 0 ? "enabled"
-                                                                                                                                             : "disabled");
+                process_printf("startup: index %lu %s\n", (unsigned long)index, strcmp(argv[1], "delete") == 0 ? "deleted" : strcmp(argv[1], "enable") == 0 ? "enabled"
+                                                                                                                                                              : "disabled");
             }
 
             return status(result);

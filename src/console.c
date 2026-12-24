@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "process.h"
 #include "kernel.h"
@@ -16,54 +17,303 @@
 
 static char line[CONSOLE_LINE_SIZE + 1]; // the command line typed so far
 static size_t length; // how many characters are in it
+static size_t cursor; // Cursor offset in the editable command line.
 static bool line_too_long; // more was typed than fits, so Enter will throw the line away
 static bool after_cr; // the last character received was CR
-static int escape; // place in an escape sequence: 0 not in one, 1 after ESC, 2 after ESC [
+static unsigned escape; // Current ANSI escape parser state.
+static unsigned escape_parameter; // Numeric parameter in the current escape sequence.
+static unsigned escape_modifier; // Modifier parameter in the current escape sequence.
+static bool escape_modified; // Whether the escape sequence supplied a modifier.
 static bool prompt_shown; // the prompt is on screen, waiting for a command
+static char history[CONSOLE_HISTORY_SIZE][CONSOLE_LINE_SIZE + 1]; // Ring of recent command lines.
+static unsigned history_count; // Number of valid history entries.
+static unsigned history_next; // Next history ring slot to overwrite.
+static unsigned history_position; // Distance from draft to the selected history entry.
+static char draft[CONSOLE_LINE_SIZE + 1]; // Unsaved command retained while browsing history.
+static size_t draft_cursor; // Cursor position retained while browsing history.
 
+/**
+ * @brief Return the console mutex stored in reserved shared RAM.
+ * @returns Result of the operation.
+ */
 static struct kernel_mutex *output_mutex(void)
 {
     return (struct kernel_mutex *)((uint8_t *)kernel_shared_memory(NULL) - KERNEL_SHARED_RESERVED_SIZE);
 }
 
-void console_lock(void)
+/**
+ * @brief Move left.
+ * @param count Number of items or columns.
+ * @returns None.
+ */
+static void move_left(size_t count)
 {
-    while (!kernel_mutex_try_lock(output_mutex()))
+    if (count == 1)
     {
-        kernel_console_drain();
-        thread_yield();
+        console_write("\b");
+    }
+
+    else if (count)
+    {
+        console_printf("\x1b[%uD", (unsigned)count);
     }
 }
 
-void console_unlock(void)
+/**
+ * @brief Move right.
+ * @param count Number of items or columns.
+ * @returns None.
+ */
+static void move_right(size_t count)
 {
-    kernel_mutex_unlock(output_mutex());
-}
-
-void console_write(const char *text)
-{
-    kernel_console_write(text);
-}
-
-void console_printf(const char *format, ...)
-{
-    char text[160];
-    va_list args;
-    va_start(args, format);
-    int written = vsnprintf(text, sizeof text, format, args);
-    va_end(args);
-    if (written < 0 || (size_t)written >= sizeof text)
+    if (count)
     {
-        console_write("console: output too long\n");
+        console_printf("\x1b[%uC", (unsigned)count);
+    }
+}
+
+/**
+ * @brief Set cursor.
+ * @param position Cursor, byte, or message position.
+ * @returns None.
+ */
+static void set_cursor(size_t position)
+{
+    if (position < cursor)
+    {
+        move_left(cursor - position);
+    }
+
+    else if (position > cursor)
+    {
+        move_right(position - cursor);
+    }
+
+    cursor = position;
+}
+
+/**
+ * @brief Redraw from.
+ * @param position Cursor, byte, or message position.
+ * @returns None.
+ */
+static void redraw_from(size_t position)
+{
+    console_write("\x1b[K");
+    console_write(line + position);
+    move_left(length - cursor);
+}
+
+/**
+ * @brief Replace line.
+ * @param text NUL-terminated text.
+ * @param position Cursor, byte, or message position.
+ * @returns None.
+ */
+static void replace_line(const char *text, size_t position)
+{
+    set_cursor(0);
+    size_t size = strlen(text);
+    if (size > CONSOLE_LINE_SIZE)
+    {
+        size = CONSOLE_LINE_SIZE;
+    }
+
+    memcpy(line, text, size);
+    line[size] = '\0';
+    length = size;
+    cursor = position < size ? position : size;
+    line_too_long = false;
+    redraw_from(0);
+}
+
+/**
+ * @brief Word character.
+ * @param character Input character or key code.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+static bool word_character(char character)
+{
+    return character != ' ' && character != '\t';
+}
+
+/**
+ * @brief Previous word.
+ * @returns Offset of the previous word boundary.
+ */
+static size_t previous_word(void)
+{
+    size_t position = cursor;
+    while (position && !word_character(line[position - 1]))
+    {
+        position--;
+    }
+
+    while (position && word_character(line[position - 1]))
+    {
+        position--;
+    }
+
+    return position;
+}
+
+/**
+ * @brief Next word.
+ * @returns Offset of the next word boundary.
+ */
+static size_t next_word(void)
+{
+    size_t position = cursor;
+    while (position < length && word_character(line[position]))
+    {
+        position++;
+    }
+
+    while (position < length && !word_character(line[position]))
+    {
+        position++;
+    }
+
+    return position;
+}
+
+/**
+ * @brief Delete range.
+ * @param start Start supplied by the caller.
+ * @param end End supplied by the caller.
+ * @returns None.
+ */
+static void delete_range(size_t start, size_t end)
+{
+    if (start >= end)
+    {
         return;
     }
 
-    console_write(text);
+    size_t old_cursor = cursor;
+    set_cursor(start);
+    memmove(line + start, line + end, length - end + 1);
+    length -= end - start;
+    cursor = old_cursor > end ? old_cursor - (end - start) : old_cursor > start ? start
+                                                                                : old_cursor;
+    line_too_long = false;
+    redraw_from(start);
 }
 
-// Cut the line into words where it stands: each space or tab is replaced by
-// an end-of-string, and argv is pointed at the start of each word. Returns
-// how many words there are, or -1 if there are more than CONSOLE_MAX_ARGS.
+/**
+ * @brief Insert character.
+ * @param character Input character or key code.
+ * @returns None.
+ */
+static void insert_character(char character)
+{
+    if (line_too_long)
+    {
+        return;
+    }
+
+    if (length == CONSOLE_LINE_SIZE)
+    {
+        line_too_long = true;
+        return;
+    }
+
+    if (character == '\t')
+    {
+        character = ' ';
+    }
+
+    size_t position = cursor;
+    memmove(line + position + 1, line + position, length - position + 1);
+    line[position] = character;
+    length++;
+    line[length] = '\0';
+    cursor++;
+    if (position + 1 == length)
+    {
+        char echo[] = {character, '\0'};
+        console_write(echo);
+    }
+
+    else
+    {
+        redraw_from(position);
+    }
+}
+
+/**
+ * @brief History index.
+ * @param position Cursor, byte, or message position.
+ * @returns Result of the operation.
+ */
+static unsigned history_index(unsigned position)
+{
+    return (history_next + CONSOLE_HISTORY_SIZE - position) % CONSOLE_HISTORY_SIZE;
+}
+
+/**
+ * @brief History add.
+ * @returns None.
+ */
+static void history_add(void)
+{
+    size_t position = 0;
+    while (position < length && !word_character(line[position]))
+    {
+        position++;
+    }
+
+    if (position == length || (history_count && strcmp(history[history_index(1)], line) == 0))
+    {
+        return;
+    }
+
+    memcpy(history[history_next], line, length + 1);
+    history_next = (history_next + 1) % CONSOLE_HISTORY_SIZE;
+    if (history_count < CONSOLE_HISTORY_SIZE)
+    {
+        history_count++;
+    }
+}
+
+/**
+ * @brief History move.
+ * @param direction History direction: negative for older, positive for newer.
+ * @returns None.
+ */
+static void history_move(int direction)
+{
+    if (direction < 0 && history_position < history_count)
+    {
+        if (!history_position)
+        {
+            memcpy(draft, line, length + 1);
+            draft_cursor = cursor;
+        }
+
+        history_position++;
+        replace_line(history[history_index(history_position)], CONSOLE_LINE_SIZE);
+    }
+
+    else if (direction > 0 && history_position)
+    {
+        if (--history_position)
+        {
+            replace_line(history[history_index(history_position)], CONSOLE_LINE_SIZE);
+        }
+
+        else
+        {
+            replace_line(draft, draft_cursor);
+        }
+    }
+}
+
+/**
+ * @brief Split line.
+ * @param argv Argument vector.
+ * @returns Argument count, or -1 when too many arguments exist.
+ */
 static int split_line(char **argv)
 {
     int argc = 0;
@@ -93,6 +343,10 @@ static int split_line(char **argv)
     }
 }
 
+/**
+ * @brief Run line.
+ * @returns None.
+ */
 static void run_line(void)
 {
     char *argv[CONSOLE_MAX_ARGS];
@@ -108,6 +362,10 @@ static void run_line(void)
     }
 }
 
+/**
+ * @brief Enter.
+ * @returns None.
+ */
 static void enter(void)
 {
     console_write("\n");
@@ -119,35 +377,163 @@ static void enter(void)
     else
     {
         line[length] = '\0';
+        history_add();
         run_line();
     }
 
     length = 0;
+    cursor = 0;
+    line[0] = '\0';
+    history_position = 0;
+    draft[0] = '\0';
+    draft_cursor = 0;
     line_too_long = false;
     escape = 0;
     prompt_shown = false;
 }
 
-// Arrow keys and the like arrive as an escape sequence: ESC, usually '[',
-// then some characters ending in a letter. The console has no use for them.
-// Returns true if this character was part of one, and so is dealt with.
-static bool skip_escape_sequence(int character)
+/**
+ * @brief Escape key.
+ * @param character Input character or key code.
+ * @returns None.
+ */
+static void escape_key(int character)
+{
+    switch (character)
+    {
+    case 'A':
+        history_move(-1);
+        break;
+
+    case 'B':
+        history_move(1);
+        break;
+
+    case 'C':
+        if (escape_modified && escape_modifier == 5)
+        {
+            set_cursor(next_word());
+        }
+
+        else
+        {
+            size_t count = escape_parameter ? escape_parameter : 1;
+            set_cursor(cursor + (count < length - cursor ? count : length - cursor));
+        }
+
+        break;
+
+    case 'D':
+        if (escape_modified && escape_modifier == 5)
+        {
+            set_cursor(previous_word());
+        }
+
+        else
+        {
+            size_t count = escape_parameter ? escape_parameter : 1;
+            set_cursor(cursor - (count < cursor ? count : cursor));
+        }
+
+        break;
+
+    case 'H':
+        set_cursor(0);
+        break;
+
+    case 'F':
+        set_cursor(length);
+        break;
+
+    case '~':
+        if (escape_parameter == 1 || escape_parameter == 7)
+        {
+            set_cursor(0);
+        }
+
+        else if (escape_parameter == 4 || escape_parameter == 8)
+        {
+            set_cursor(length);
+        }
+
+        else if (escape_parameter == 3 && cursor < length)
+        {
+            delete_range(cursor, cursor + 1);
+        }
+
+        break;
+
+    default:
+        break;
+    }
+}
+
+/**
+ * @brief Escape sequence.
+ * @param character Input character or key code.
+ * @returns True on success or when the condition holds; false otherwise.
+ */
+static bool escape_sequence(int character)
 {
     if (character == 0x1b)
     {
         escape = 1;
+        escape_parameter = escape_modifier = 0;
+        escape_modified = false;
         return true;
     }
 
     if (escape == 1)
     {
-        escape = character == '[' ? 2 : 0;
+        if (character == '[' || character == 'O')
+        {
+            escape = character == '[' ? 2 : 3;
+        }
+
+        else
+        {
+            if (character == 'b')
+            {
+                set_cursor(previous_word());
+            }
+
+            else if (character == 'f')
+            {
+                set_cursor(next_word());
+            }
+
+            escape = 0;
+        }
+
         return true;
     }
 
-    if (escape == 2)
+    if (escape == 2 || escape == 3)
     {
+        if (escape == 2 && character >= '0' && character <= '9')
+        {
+            unsigned *value = escape_modified ? &escape_modifier : &escape_parameter;
+            if (*value < 100)
+            {
+                *value = *value * 10 + (unsigned)(character - '0');
+            }
+
+            return true;
+        }
+
+        if (escape == 2 && character == ';')
+        {
+            escape_modified = true;
+            return true;
+        }
+
         if (character >= 0x40 && character <= 0x7e)
+        {
+            escape_key(character);
+            escape = 0;
+        }
+
+        else
         {
             escape = 0;
         }
@@ -158,7 +544,86 @@ static bool skip_escape_sequence(int character)
     return false;
 }
 
-// Deal with one key typed at the prompt.
+/**
+ * @brief Control key.
+ * @param character Input character or key code.
+ * @returns None.
+ */
+static void control_key(int character)
+{
+    switch (character)
+    {
+    case 0x01:
+        set_cursor(0);
+        break;
+    case 0x02:
+        if (cursor)
+        {
+            set_cursor(cursor - 1);
+        }
+
+        break;
+    case 0x03:
+        set_cursor(length);
+        console_write("^C\n");
+        line[0] = '\0';
+        length = cursor = 0;
+        line_too_long = false;
+        history_position = 0;
+        draft[0] = '\0';
+        draft_cursor = 0;
+        prompt_shown = false;
+        break;
+    case 0x04:
+        if (cursor < length)
+        {
+            delete_range(cursor, cursor + 1);
+        }
+
+        break;
+    case 0x05:
+        set_cursor(length);
+        break;
+    case 0x06:
+        if (cursor < length)
+        {
+            set_cursor(cursor + 1);
+        }
+
+        break;
+    case 0x0b:
+        delete_range(cursor, length);
+        line_too_long = false;
+        break;
+    case 0x0c:
+        console_write("\x1b[2J\x1b[H> ");
+        console_write(line);
+        move_left(length - cursor);
+        prompt_shown = true;
+        break;
+    case 0x0e:
+        history_move(1);
+        break;
+    case 0x10:
+        history_move(-1);
+        break;
+    case 0x15:
+        delete_range(0, cursor);
+        line_too_long = false;
+        break;
+    case 0x17:
+        delete_range(previous_word(), cursor);
+        break;
+    default:
+        break;
+    }
+}
+
+/**
+ * @brief Key.
+ * @param character Input character or key code.
+ * @returns None.
+ */
 static void key(int character)
 {
     if (character == '\r' || character == '\n')
@@ -167,43 +632,45 @@ static void key(int character)
         return;
     }
 
-    if (skip_escape_sequence(character))
+    if (escape_sequence(character))
     {
         return;
     }
 
-    if (character == '\b' || character == 0x7f) // backspace or delete
+    if (character == '\b' || character == 0x7f)
     {
-        if (length && !line_too_long)
+        if (line_too_long)
         {
-            length--;
-            console_write("\b \b"); // step back, blank the character, step back again
+            line_too_long = false;
+        }
+
+        if (cursor)
+        {
+            delete_range(cursor - 1, cursor);
         }
 
         return;
     }
 
+    if (character < 0x20 && character != '\t')
+    {
+        control_key(character);
+        return;
+    }
+
     bool printable = (character >= 0x20 && character <= 0x7e) || character == '\t';
-    if (!printable || line_too_long)
+    if (!printable)
     {
         return;
     }
 
-    if (length == CONSOLE_LINE_SIZE)
-    {
-        line_too_long = true;
-        return;
-    }
-
-    line[length++] = (char)character;
-    char echo[] = {(char)character, '\0'};
-    console_write(echo);
+    insert_character((char)character);
 }
 
-// Show the prompt, unless it is already showing or a process has the
-// foreground. Calling this after anything that might have changed either
-// is all it takes to bring the prompt back at the right moments: after a
-// command has run, and after a foreground process has ended.
+/**
+ * @brief Show prompt.
+ * @returns None.
+ */
 static void show_prompt(void)
 {
     if (!prompt_shown && !process_foreground_running())
@@ -214,8 +681,11 @@ static void show_prompt(void)
     }
 }
 
-// One turn of the console thread, made while holding the console lock.
-// `character` is the key that was typed, or negative if there was none.
+/**
+ * @brief Turn.
+ * @param character Input character or key code.
+ * @returns None.
+ */
 static void turn(int character)
 {
     // A terminal sends Enter as CR, as LF, or as CR followed by LF. Either
@@ -241,6 +711,65 @@ static void turn(int character)
     show_prompt();
 }
 
+/**
+ * @brief Acquire the console output lock, draining queued output while waiting.
+ * @returns None.
+ */
+void console_lock(void)
+{
+    while (!kernel_mutex_try_lock(output_mutex()))
+    {
+        kernel_console_drain();
+        thread_yield();
+    }
+}
+
+/**
+ * @brief Release the console output lock.
+ * @returns None.
+ */
+void console_unlock(void)
+{
+    kernel_mutex_unlock(output_mutex());
+}
+
+/**
+ * @brief Queue console output without acquiring the output lock.
+ * @param text NUL-terminated text.
+ * @returns None.
+ */
+void console_write(const char *text)
+{
+    kernel_console_write(text);
+}
+
+/**
+ * @brief Format and queue console output; oversized output is reported explicitly.
+ * @param format printf-style format string.
+ * @param ... Values for the format string.
+ * @returns None.
+ */
+void console_printf(const char *format, ...)
+{
+    char text[160];
+    va_list args;
+    va_start(args, format);
+    int written = vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (written < 0 || (size_t)written >= sizeof text)
+    {
+        console_write("console: output too long\n");
+        return;
+    }
+
+    console_write(text);
+}
+
+/**
+ * @brief Run the trusted console service and dispatch input to the current foreground process.
+ * @param arg Opaque entry argument.
+ * @returns None.
+ */
 void console_thread(void *arg)
 {
     (void)arg;
@@ -268,32 +797,4 @@ void console_thread(void *arg)
             thread_sleep(IDLE_SLEEP_MS);
         }
     }
-}
-
-bool parse_int(const char *text, uint32_t *id)
-{
-    uint32_t value = 0;
-    if (!*text)
-    {
-        return false;
-    }
-
-    for (; *text; text++)
-    {
-        if (*text < '0' || *text > '9')
-        {
-            return false;
-        }
-
-        unsigned digit = (unsigned)(*text - '0');
-        if (value > (UINT32_MAX - digit) / 10)
-        {
-            return false;
-        }
-
-        value = value * 10 + digit;
-    }
-
-    *id = value;
-    return true;
 }

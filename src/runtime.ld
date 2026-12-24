@@ -4,6 +4,7 @@ SECTIONS
 {
     .runtime_text :
     {
+        /* Compiler runtime helpers remain executable by unprivileged processes. */
         *libgcc.a:(.text* .rodata*)
         *libm.a:(.text* .rodata*)
         *libc.a:*lib_a-mem*.o(.text* .rodata*)
@@ -12,5 +13,6 @@ SECTIONS
 
 INSERT AFTER .text;
 
-ASSERT(__flash_binary_end <= ORIGIN(FLASH) + LENGTH(FLASH) - 8192,
-       "firmware overlaps the reserved startup flash sectors")
+/* The final sector is reserved for persistent startup configuration. */
+ASSERT(__flash_binary_end <= ORIGIN(FLASH) + LENGTH(FLASH) - 4096,
+       "firmware overlaps the reserved startup flash sector")

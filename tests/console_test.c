@@ -183,6 +183,19 @@ static void type(const char *text)
     }
 }
 
+static void clear_editor(void)
+{
+    line[0] = '\0';
+    length = cursor = 0;
+    line_too_long = false;
+    escape = escape_parameter = escape_modifier = 0;
+    escape_modified = false;
+    history_count = history_next = history_position = 0;
+    memset(history, 0, sizeof history);
+    draft[0] = '\0';
+    draft_cursor = 0;
+}
+
 int main(void)
 {
     // The prompt appears once, before anything is typed
@@ -278,6 +291,136 @@ int main(void)
 
     assert(startup_inits == 1 && startup_runs == 1 && !locked);
     assert(strstr(output, "multi console (type help)\n> "));
+
+    stop_console = false;
+    clear_editor();
+    reset();
+    type("echo ac");
+    type("\x1b[D");
+    type("b");
+    assert(strcmp(line, "echo abc") == 0 && cursor == 7);
+    assert(strstr(output, "\b") && strstr(output, "\x1b[K"));
+    type("\n");
+    assert(calls == 1 && strcmp(first_argument, "abc") == 0);
+
+    clear_editor();
+    reset();
+    type("echo abcd");
+    type("\x1b[H");
+    assert(cursor == 0);
+    type("\x1b[6C");
+    assert(cursor == 6);
+    type("\x1b[3~");
+    assert(strcmp(line, "echo acd") == 0 && cursor == 6);
+    type("\b");
+    assert(strcmp(line, "echo cd") == 0 && cursor == 5);
+    type("\x1b[F");
+    assert(cursor == length);
+    type("\n");
+    assert(calls == 1 && strcmp(first_argument, "cd") == 0);
+
+    clear_editor();
+    reset();
+    type("echo one two");
+    type("\x17");
+    assert(strcmp(line, "echo one ") == 0);
+    type("three\n");
+    assert(calls == 1 && arguments == 3 && strcmp(first_argument, "one") == 0);
+
+    clear_editor();
+    reset();
+    type("echo abc def");
+    type("\x1b[1~");
+    type("\x1b[5C");
+    type("\x0b");
+    assert(strcmp(line, "echo ") == 0 && cursor == 5);
+    type("new");
+    type("\x1b[4~");
+    type("\n");
+    assert(calls == 1 && strcmp(first_argument, "new") == 0);
+
+    clear_editor();
+    reset();
+    type("echo old");
+    type("\x01");
+    type("\x15");
+    assert(strcmp(line, "echo old") == 0 && cursor == 0);
+    type("\x1b[4~");
+    type("\x15");
+    assert(length == 0 && cursor == 0);
+    type("echo clear");
+    type("\x03");
+    assert(length == 0 && cursor == 0 && strstr(output, "^C\n"));
+
+    clear_editor();
+    reset();
+    type("  \n");
+    assert(history_count == 0);
+    type("echo one\n");
+    type("echo two\n");
+    type("echo two\n");
+    assert(history_count == 2);
+    type("echo draft");
+    type("\x1b[A");
+    assert(strcmp(line, "echo two") == 0 && cursor == length);
+    type("\x1b[A");
+    assert(strcmp(line, "echo one") == 0);
+    type("\x1b[A");
+    assert(strcmp(line, "echo one") == 0);
+    type("\x1b[B");
+    assert(strcmp(line, "echo two") == 0);
+    type("\x1b[B");
+    assert(strcmp(line, "echo draft") == 0);
+    type("\n");
+    assert(history_count == 3 && strcmp(first_argument, "draft") == 0);
+
+    clear_editor();
+    reset();
+    for (unsigned i = 0; i < 30; i++)
+    {
+        char command[32];
+        snprintf(command, sizeof command, "echo h%u\n", i);
+        type(command);
+    }
+
+    assert(history_count == CONSOLE_HISTORY_SIZE);
+    for (unsigned i = 0; i < CONSOLE_HISTORY_SIZE; i++)
+    {
+        type("\x1b[A");
+    }
+
+    assert(strcmp(line, "echo h5") == 0);
+    type("\x1b[A");
+    assert(strcmp(line, "echo h5") == 0);
+    type("\x1b[B");
+    assert(strcmp(line, "echo h6") == 0);
+
+    clear_editor();
+    reset();
+    type("echo one two");
+    type("\x1b[1;5D");
+    assert(cursor == 9);
+    type("\x1b[1;5C");
+    assert(cursor == length);
+    type("\x1bOD");
+    assert(cursor == length - 1);
+    type("\x1bOF");
+    assert(cursor == length);
+    type("\x0c");
+    assert(strstr(output, "\x1b[2J\x1b[H> "));
+
+    clear_editor();
+    reset();
+    for (unsigned i = 0; i < CONSOLE_LINE_SIZE + 1; i++)
+    {
+        type("a");
+    }
+
+    assert(length == CONSOLE_LINE_SIZE && line_too_long);
+    type("\b");
+    assert(!line_too_long && length == CONSOLE_LINE_SIZE - 1);
+    type("b");
+    assert(length == CONSOLE_LINE_SIZE && !line_too_long);
 
     puts("console tests passed");
     return 0;

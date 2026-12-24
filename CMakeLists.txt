@@ -36,6 +36,7 @@ add_executable(multi
     src/apps/startup.c
     src/apps/watch.c
     src/apps/thread.c
+    src/apps/blink.c
 )
 
 # Process translation units use static main; the firmware main remains global.
@@ -106,6 +107,11 @@ target_compile_definitions(multi PRIVATE PICO_DEFAULT_UART_BAUD_RATE=${MULTI_CON
 option(MULTI_CONSOLE_USB "Also enable USB stdio" ON)
 pico_enable_stdio_usb(multi ${MULTI_CONSOLE_USB})
 pico_enable_stdio_uart(multi 1)
+target_compile_definitions(multi PRIVATE
+    USBD_MANUFACTURER=\"PICO\"
+    USBD_PRODUCT=\"RP2350\ Kernel\ Console\"
+    USBD_DESC_STR_MAX=32
+)
 
 # Produce multi.uf2 for drag-and-drop flashing
 pico_add_extra_outputs(multi)

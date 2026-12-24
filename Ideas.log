@@ -13,12 +13,20 @@
 [x] Move processes.x up a level
 [x] Sync top and shared view formats
 [x] Process to have threads and top to show a tree-view
-[ ] Real-time processing, no context switches for the current process
-[ ] Interprocessor communication
-[ ] Load a process from external storage
-[ ] Extend console, up down, left right navigation, history...
-[ ] Commenting
+[x] Extend console, up down, left right navigation, history...
+[x] Commenting
 [ ] Purpose readme
 [x] Startup configuration, apps to run on startup
+[x] Rebuild and understand blink
+[ ] Load a process from external storage
+[x] USB Identifier
+[ ] IRQ priority processing
+
+[ ] Real-time processing, no context switches for the current process
 [ ] Hub75 LED matrix control
-[ ] Rebuild and understand blink
+[ ] MCP2517 CAN controller
+[ ] Max31865 PT100/PT1000 RTD sensor
+[ ] HX711 load cell amplifier
+[ ] I2C battery management system
+[ ] SPI Analog-to-digital converter
+[ ] Interprocessor communication

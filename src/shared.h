@@ -1,64 +1,71 @@
 #ifndef SHARED_H
-#define SHARED_H
+#define SHARED_H // Include guard.
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #ifndef SHARED_POOL_SIZE
-#define SHARED_POOL_SIZE 4096
+#define SHARED_POOL_SIZE 4096 // Packed shared dictionary pool size.
 #endif
 
-#define SHARED_KEY_SIZE 25
-#define SHARED_VALUE_MAX_SIZE 256
-#define SHARED_VALUE_HEADER_SIZE 43
+#define SHARED_KEY_SIZE 25 // Shared key capacity including terminator.
+#define SHARED_VALUE_MAX_SIZE 256 // Maximum shared payload length.
+#define SHARED_VALUE_HEADER_SIZE 43 // Packed shared header size.
 
+/**
+ * @brief Supported packed shared-value types.
+ */
 enum shared_type
 {
-    SHARED_TYPE_BOOL = 1,
-    SHARED_TYPE_I8,
-    SHARED_TYPE_U8,
-    SHARED_TYPE_I16,
-    SHARED_TYPE_U16,
-    SHARED_TYPE_I32,
-    SHARED_TYPE_U32,
-    SHARED_TYPE_I64,
-    SHARED_TYPE_U64,
-    SHARED_TYPE_F32,
-    SHARED_TYPE_F64,
-    SHARED_TYPE_STRING,
-    SHARED_TYPE_BYTES,
-    SHARED_TYPE_ARRAY = SHARED_TYPE_BYTES,
-    SHARED_TYPE_INT = SHARED_TYPE_I32,
-    SHARED_TYPE_UINT = SHARED_TYPE_U32,
-    SHARED_TYPE_FLOAT = SHARED_TYPE_F32,
-    SHARED_TYPE_DOUBLE = SHARED_TYPE_F64,
+    SHARED_TYPE_BOOL = 1, // Shared value type bool.
+    SHARED_TYPE_I8, // Shared value type i8.
+    SHARED_TYPE_U8, // Shared value type u8.
+    SHARED_TYPE_I16, // Shared value type i16.
+    SHARED_TYPE_U16, // Shared value type u16.
+    SHARED_TYPE_I32, // Shared value type i32.
+    SHARED_TYPE_U32, // Shared value type u32.
+    SHARED_TYPE_I64, // Shared value type i64.
+    SHARED_TYPE_U64, // Shared value type u64.
+    SHARED_TYPE_F32, // Shared value type f32.
+    SHARED_TYPE_F64, // Shared value type f64.
+    SHARED_TYPE_STRING, // Shared value type string.
+    SHARED_TYPE_BYTES, // Shared value type bytes.
+    SHARED_TYPE_ARRAY = SHARED_TYPE_BYTES, // Shared value type array.
+    SHARED_TYPE_INT = SHARED_TYPE_I32, // Shared value type int.
+    SHARED_TYPE_UINT = SHARED_TYPE_U32, // Shared value type uint.
+    SHARED_TYPE_FLOAT = SHARED_TYPE_F32, // Shared value type float.
+    SHARED_TYPE_DOUBLE = SHARED_TYPE_F64, // Shared value type double.
 };
 
+/**
+ * @brief Result codes for shared-value operations.
+ */
 enum shared_status
 {
-    SHARED_INVALID = 0,
-    SHARED_OK = 1,
-    SHARED_EXISTS,
-    SHARED_FULL,
-    SHARED_NOT_FOUND,
-    SHARED_TOO_LARGE,
-    SHARED_TYPE_MISMATCH,
-    SHARED_TOO_SMALL,
+    SHARED_INVALID = 0, // Shared dictionary result: invalid.
+    SHARED_OK = 1, // Shared dictionary result: ok.
+    SHARED_EXISTS, // Shared dictionary result: exists.
+    SHARED_FULL, // Shared dictionary result: full.
+    SHARED_NOT_FOUND, // Shared dictionary result: not found.
+    SHARED_TOO_LARGE, // Shared dictionary result: too large.
+    SHARED_TYPE_MISMATCH, // Shared value type mismatch.
+    SHARED_TOO_SMALL, // Shared dictionary result: too small.
 };
 
-// Packed wire layout: little-endian scalar fields and scalar values, followed
-// by exactly len payload bytes. The pool stores max_len bytes per entry.
+/**
+ * @brief Packed shared-value header and inline payload.
+ */
 struct __attribute__((packed)) shared_memory_value
 {
-    char key[SHARED_KEY_SIZE];
-    uint64_t timestamp;
+    char key[SHARED_KEY_SIZE]; // NUL-terminated shared value key.
+    uint64_t timestamp; // Publication timestamp in microseconds.
     uint8_t index; // zero-based registration order in the pool
-    uint16_t max_len;
-    uint16_t len;
+    uint16_t max_len; // Registered payload capacity in bytes.
+    uint16_t len; // Current payload length in bytes.
     uint8_t type; // shared_type
     uint32_t count; // successful publications; zero means unpublished
-    uint8_t value[];
+    uint8_t value[]; // Inline packed payload bytes.
 };
 
 typedef struct shared_memory_value shared_memory_value_t;
@@ -66,14 +73,22 @@ typedef struct shared_memory_value shared_memory_value_t;
 _Static_assert(sizeof(struct shared_memory_value) == SHARED_VALUE_HEADER_SIZE, "shared value header must stay packed");
 _Static_assert(offsetof(struct shared_memory_value, value) == SHARED_VALUE_HEADER_SIZE, "shared value payload must follow the header");
 
+/**
+ * @brief Shared dictionary capacity and usage snapshot.
+ */
 struct shared_pool_info
 {
-    uint32_t capacity;
-    uint32_t used;
-    uint32_t count;
-    uint64_t now_us;
+    uint32_t capacity; // Pool capacity in bytes.
+    uint32_t used; // Whether an entry is present or how many bytes are used.
+    uint32_t count; // Successful publications, or number of entries according to context.
+    uint64_t now_us; // Uptime in microseconds when the pool was sampled.
 };
 
+/**
+ * @brief Return the fixed payload size of a scalar shared type.
+ * @param type Shared value type.
+ * @returns Size in bytes, or zero for variable-size or unknown types.
+ */
 static inline size_t shared_type_size(enum shared_type type)
 {
     switch (type)
@@ -102,6 +117,11 @@ static inline size_t shared_type_size(enum shared_type type)
     }
 }
 
+/**
+ * @brief Return a printable shared type name.
+ * @param type Shared value type.
+ * @returns Static type name, or "unknown" for an unsupported type.
+ */
 static inline const char *shared_type_name(enum shared_type type)
 {
     switch (type)
@@ -150,35 +170,108 @@ static inline const char *shared_type_name(enum shared_type type)
     }
 }
 
-// Registration is idempotent for the same key/type/capacity. Scalar capacity
-// may be zero to use its fixed size; strings and bytes require 1..256.
+/**
+ * @brief Handle register result for the packed shared-value pool.
+ * @param key Shared value key.
+ * @param type Shared value type.
+ * @param max_len Registered maximum payload length.
+ * @returns Status code describing the result.
+ */
 enum shared_status shared_register_result(const char *key, enum shared_type type, size_t max_len);
+
+/**
+ * @brief Handle publish result for the packed shared-value pool.
+ * @param key Shared value key.
+ * @param value Value to publish or assign.
+ * @param len Payload length in bytes.
+ * @returns Status code describing the result.
+ */
 enum shared_status shared_publish_result(const char *key, const void *value, size_t len);
+
+/**
+ * @brief Handle read result for the packed shared-value pool.
+ * @param key Shared value key.
+ * @param out Destination populated on success.
+ * @param capacity Destination capacity in bytes.
+ * @returns Status code describing the result.
+ */
 enum shared_status shared_read_result(const char *key, struct shared_memory_value *out, size_t capacity);
+
+/**
+ * @brief Handle snapshot result for the packed shared-value pool.
+ * @param index Zero-based index.
+ * @param out Destination populated on success.
+ * @param capacity Destination capacity in bytes.
+ * @returns Status code describing the result.
+ */
 enum shared_status shared_snapshot_result(uint32_t index, struct shared_memory_value *out, size_t capacity);
+
+/**
+ * @brief Handle info result for the packed shared-value pool.
+ * @param info Destination for a snapshot or information structure.
+ * @returns Status code describing the result.
+ */
 enum shared_status shared_info_result(struct shared_pool_info *info);
+
+/**
+ * @brief Handle count for the packed shared-value pool.
+ * @returns Number of entries or items.
+ */
 uint32_t shared_count(void);
 
+/**
+ * @brief Register a shared value using the boolean convenience API.
+ * @param key Shared value key.
+ * @param type Shared value type.
+ * @param max_len Maximum payload length.
+ * @returns True when registration succeeds.
+ */
 static inline bool shared_register(const char *key, enum shared_type type, size_t max_len)
 {
     return shared_register_result(key, type, max_len) == SHARED_OK;
 }
 
+/**
+ * @brief Publish a shared value using the boolean convenience API.
+ * @param key Shared value key.
+ * @param value Payload to publish.
+ * @param len Payload length in bytes.
+ * @returns True when publication succeeds.
+ */
 static inline bool shared_publish(const char *key, const void *value, size_t len)
 {
     return shared_publish_result(key, value, len) == SHARED_OK;
 }
 
+/**
+ * @brief Read a shared value using the boolean convenience API.
+ * @param key Shared value key.
+ * @param out Destination for the packed value.
+ * @param capacity Destination capacity in bytes.
+ * @returns True when the value fits and exists.
+ */
 static inline bool shared_read(const char *key, struct shared_memory_value *out, size_t capacity)
 {
     return shared_read_result(key, out, capacity) == SHARED_OK;
 }
 
+/**
+ * @brief Read a shared value by index using the boolean convenience API.
+ * @param index Zero-based registration index.
+ * @param out Destination for the packed value.
+ * @param capacity Destination capacity in bytes.
+ * @returns True when the entry fits and exists.
+ */
 static inline bool shared_snapshot(uint32_t index, struct shared_memory_value *out, size_t capacity)
 {
     return shared_snapshot_result(index, out, capacity) == SHARED_OK;
 }
 
+/**
+ * @brief Read pool information using the boolean convenience API.
+ * @param info Destination for pool information.
+ * @returns True when information is available.
+ */
 static inline bool shared_info(struct shared_pool_info *info)
 {
     return shared_info_result(info) == SHARED_OK;

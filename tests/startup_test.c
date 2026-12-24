@@ -9,7 +9,10 @@
 #include "../src/apps/startup.c"
 #undef main
 
-static uint8_t flash[STARTUP_SECTORS][4096] __attribute__((aligned(8)));
+#define LEGACY_SECTOR 0
+#define CONFIG_SECTOR 1
+
+static uint8_t flash[2][4096] __attribute__((aligned(8)));
 static bool privileged = true, service = true, fail_write;
 static unsigned writes, launched, invoked, messages;
 static char output[2048], launched_name[32], launched_arg[32], invoked_name[32], invoked_arg[32];
@@ -21,23 +24,49 @@ bool arch_privileged(void)
     return privileged;
 }
 
-const struct startup_image *startup_flash_image(unsigned sector)
+const struct startup_image *startup_flash_image(void)
 {
-    assert(sector < STARTUP_SECTORS);
-    return (const struct startup_image *)flash[sector];
+    return (const struct startup_image *)flash[CONFIG_SECTOR];
 }
 
-bool startup_flash_write(unsigned sector, const struct startup_image *image)
+bool startup_flash_write(struct startup_image *image)
 {
-    assert(sector < STARTUP_SECTORS);
     writes++;
     if (fail_write)
     {
         return false;
     }
 
-    memset(flash[sector], 0xff, sizeof flash[sector]);
-    memcpy(flash[sector], image, sizeof *image);
+    memset(flash[CONFIG_SECTOR], 0xff, sizeof flash[CONFIG_SECTOR]);
+    memcpy(flash[CONFIG_SECTOR], image, sizeof *image);
+    return true;
+}
+
+bool process_parse_int(const char *text, uint32_t *value)
+{
+    if (!text || !*text)
+    {
+        return false;
+    }
+
+    uint32_t parsed = 0;
+    for (; *text; text++)
+    {
+        if (*text < '0' || *text > '9')
+        {
+            return false;
+        }
+
+        unsigned digit = (unsigned)(*text - '0');
+        if (parsed > (UINT32_MAX - digit) / 10)
+        {
+            return false;
+        }
+
+        parsed = parsed * 10 + digit;
+    }
+
+    *value = parsed;
     return true;
 }
 
@@ -115,7 +144,6 @@ static void clear_output(void)
 static void reload(void)
 {
     loaded = ran = false;
-    active_sector = -1;
     memset(&config, 0, sizeof config);
     memset(&pending, 0, sizeof pending);
 }
@@ -152,7 +180,7 @@ int main(void)
     startup_run();
     assert(launched == 1 && strcmp(launched_name, "counter") == 0 && strcmp(launched_arg, "100") == 0);
     assert(invoked == 1 && strcmp(invoked_name, "help") == 0 && strcmp(invoked_arg, "top") == 0);
-    assert(messages == 2 && strstr(message[0], "started counter 100 (pid 42)") && strstr(message[1], "started help top (console)"));
+    assert(messages == 2 && strstr(message[0], "Started counter 100 (pid 42)") && strstr(message[1], "Started help top (console)"));
     startup_run();
     assert(launched == 1 && invoked == 1);
 
@@ -172,10 +200,21 @@ int main(void)
     assert(startup_init() && startup_get(0, &entry) && entry.enabled);
     fail_write = false;
     assert(startup_enable(0, false) == STARTUP_OK);
-    flash[1][offsetof(struct startup_image, crc)] ^= 1;
+    flash[CONFIG_SECTOR][offsetof(struct startup_image, crc)] ^= 1;
     reload();
-    assert(startup_init() && startup_get(0, &entry) && entry.enabled);
+    assert(startup_init() && !startup_get(0, &entry));
     assert(messages == 1 && severity[0] == SEVERITY_WARNING);
+
+    reset();
+    assert(startup_add(2, counter, &index) == STARTUP_OK);
+    memcpy(flash[LEGACY_SECTOR], flash[CONFIG_SECTOR], sizeof flash[LEGACY_SECTOR]);
+    struct startup_image *legacy = (struct startup_image *)flash[LEGACY_SECTOR];
+    legacy->generation = 1000;
+    legacy->crc = startup_crc(legacy);
+    assert(startup_delete(0) == STARTUP_OK);
+    reload();
+    assert(startup_init() && !startup_get(0, &entry) && !messages);
+    assert(startup_valid((const struct startup_image *)flash[LEGACY_SECTOR]));
 
     reset();
     assert(startup_init());
@@ -207,7 +246,7 @@ int main(void)
     char *disable[] = {"startup", "disable", "0"};
     assert(app_startup.entry(3, disable) == EXIT_SUCCESS && strstr(output, "disabled"));
     clear_output();
-    assert(app_startup.entry(1, list) == EXIT_SUCCESS && strstr(output, "counter 100") && strstr(output, "no"));
+    assert(app_startup.entry(1, list) == EXIT_SUCCESS && strstr(output, "counter 100") && strstr(output, "No"));
     clear_output();
     char *enable[] = {"startup", "enable", "0"};
     assert(app_startup.entry(3, enable) == EXIT_SUCCESS && strstr(output, "enabled"));

@@ -65,7 +65,7 @@ static void worker(void *arg)
     struct thread_test *test = w->test;
     for (;;)
     {
-        if (thread_cancelled() || !thread_exists(test->parent))
+        if (process_cancelled() || !process_exists(test->parent))
         {
             return;
         }
@@ -169,7 +169,7 @@ static int main(int argc, char **argv)
     for (unsigned i = 0; i < count; i++)
     {
         struct worker *w = &test->workers[i];
-        thread_cancel(w->id);
+        process_cancel(w->id);
     }
 
     if (!process_cancelled())
@@ -180,7 +180,7 @@ static int main(int argc, char **argv)
             alive = false;
             for (unsigned i = 0; i < count; i++)
             {
-                if (thread_exists(test->workers[i].id))
+                if (process_exists(test->workers[i].id))
                 {
                     alive = true;
                     break;
@@ -206,7 +206,7 @@ static int main(int argc, char **argv)
     }
 
     process_printf("Thread test %s\n", process_cancelled() ? "stopped" : "done");
-    process_printf("Thread count %lu; counter %llu; f_counter %.1f, primes %lu\n", (unsigned long)count, (unsigned long long)counter, f_counter, primes);
+    process_printf("Thread count %lu; counter %llu; f_counter %.1f, primes %lu\n", (unsigned long)count, (unsigned long long)counter, f_counter, (unsigned long)primes);
 
     if (!process_cancelled())
     {

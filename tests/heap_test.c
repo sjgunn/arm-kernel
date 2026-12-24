@@ -38,7 +38,7 @@ void kernel_mutex_unlock(struct kernel_mutex *mutex)
     mutex->owner = NULL;
 }
 
-bool thread_exists(uint32_t id)
+bool process_exists(uint32_t id)
 {
     return id == 1 && parent_alive;
 }

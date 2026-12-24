@@ -100,6 +100,18 @@ void arch_usbboot(void)
     abort();
 }
 
+int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
+{
+    (void)period;
+    (void)token;
+    return 1;
+}
+
+void arch_alarm_cancel(int32_t id)
+{
+    (void)id;
+}
+
 uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
 {
     (void)n;
@@ -143,7 +155,7 @@ static uint32_t create(const char *name)
 
 static unsigned slot(uint32_t id)
 {
-    for (unsigned i = 0; i < KERNEL_MAX_THREADS; i++)
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
     {
         if (threads[i].id == id)
         {
@@ -159,8 +171,8 @@ int main(void)
 {
     uint32_t a = create("A");
     uint32_t b = create("B");
-    assert(a != b && thread_exists(a) && thread_exists(b));
-    assert(!thread_exists(0) && !thread_kill(0));
+    assert(a != b && process_exists(a) && process_exists(b));
+    assert(!process_exists(0) && !process_kill(0));
     assert(thread_current_id() == 0);
 
     uint32_t reserved = 0;
@@ -171,51 +183,51 @@ int main(void)
     }
 
     assert(!process_create_sized("R", entry, NULL, 256));
-    assert(thread_kill(reserved));
+    assert(process_kill(reserved));
     for (unsigned i = 2; i < KERNEL_MAX_PROCESSES - 1; i++)
     {
-        assert(thread_kill(threads[i].id));
+        assert(process_kill(threads[i].id));
     }
 
     kernel_current[0] = &threads[0];
     threads[0].on_core = true;
     assert(thread_current_id() == a);
     core = 1;
-    assert(thread_kill(a));
+    assert(process_kill(a));
     core = 0;
-    assert(threads[0].state == THREAD_EXITING && thread_exists(a));
-    assert(!thread_kill(a));
+    assert(threads[0].state == PROCESS_EXITING && process_exists(a));
+    assert(!process_kill(a));
     assert(kernel_pick_next() == &threads[1]);
-    assert(threads[0].state == THREAD_UNUSED && !thread_exists(a));
+    assert(threads[0].state == PROCESS_UNUSED && !process_exists(a));
 
     kernel_current[0] = NULL;
     threads[1].on_core = false;
-    assert(thread_kill(b));
-    assert(!thread_exists(b));
-    assert(!thread_kill(b));
+    assert(process_kill(b));
+    assert(!process_exists(b));
+    assert(!process_kill(b));
 
     uint32_t c = create("C");
     assert(c != a && c != b);
-    assert(thread_kill(c));
-    assert(!thread_exists(c));
+    assert(process_kill(c));
+    assert(!process_exists(c));
 
     uint32_t d = create("D");
-    assert(thread_kill(d));
-    assert(!thread_exists(d));
+    assert(process_kill(d));
+    assert(!process_exists(d));
 
     uint32_t graceful = create("G");
     unsigned g_slot = slot(graceful);
-    threads[g_slot].state = THREAD_SLEEPING;
-    assert(thread_cancel(graceful) && thread_cancel(graceful));
-    assert(threads[g_slot].state == THREAD_READY && threads[g_slot].cancel_requested);
-    assert(thread_exists(graceful) && thread_cancel_requested(graceful));
+    threads[g_slot].state = PROCESS_SLEEPING;
+    assert(process_cancel(graceful) && process_cancel(graceful));
+    assert(threads[g_slot].state == PROCESS_READY && threads[g_slot].cancel_requested);
+    assert(process_exists(graceful) && process_cancel_requested(graceful));
     kernel_current[0] = &threads[g_slot];
-    assert(thread_cancelled());
-    threads[g_slot].state = THREAD_READY;
+    assert(process_cancelled());
+    threads[g_slot].state = PROCESS_READY;
     thread_sleep(1000);
-    assert(threads[g_slot].state == THREAD_READY);
+    assert(threads[g_slot].state == PROCESS_READY);
     kernel_current[0] = NULL;
-    assert(thread_kill(graceful) && !thread_exists(graceful));
+    assert(process_kill(graceful) && !process_exists(graceful));
 
     uint32_t waiting = create("W");
     unsigned w_slot = slot(waiting);
@@ -228,14 +240,14 @@ int main(void)
     }
 
     leave = false;
-    assert(threads[w_slot].state == THREAD_BLOCKED);
+    assert(threads[w_slot].state == PROCESS_BLOCKED);
     core = 1;
-    assert(thread_cancel(waiting));
+    assert(process_cancel(waiting));
     core = 0;
     assert(!kernel_semaphore_wait_cancelable(&semaphore));
-    assert(thread_cancelled());
+    assert(process_cancelled());
     kernel_current[0] = NULL;
-    assert(thread_kill(waiting));
+    assert(process_kill(waiting));
 
     uint32_t mutex_waiter = create("M");
     unsigned m_slot = slot(mutex_waiter);
@@ -249,14 +261,14 @@ int main(void)
     }
 
     leave = false;
-    assert(threads[m_slot].state == THREAD_BLOCKED);
+    assert(threads[m_slot].state == PROCESS_BLOCKED);
     core = 1;
-    assert(thread_cancel(mutex_waiter));
+    assert(process_cancel(mutex_waiter));
     core = 0;
     assert(!kernel_mutex_lock_cancelable(&mutex));
     assert(mutex.owner == &idle[0]);
     kernel_current[0] = NULL;
-    assert(thread_kill(mutex_waiter));
+    assert(process_kill(mutex_waiter));
 
     uint32_t h = create("H");
     unsigned h_slot = slot(h);
@@ -266,8 +278,8 @@ int main(void)
     kernel_mutex_lock(&heap_mutex);
     assert(threads[h_slot].heap_operation);
     core = 1;
-    assert(thread_kill(h) && threads[h_slot].cancel_pending);
-    assert(thread_exists(h) && threads[h_slot].state == THREAD_READY);
+    assert(process_kill(h) && threads[h_slot].cancel_pending);
+    assert(process_exists(h) && threads[h_slot].state == PROCESS_READY);
     core = 0;
     kernel_mutex_unlock(&heap_mutex);
     leave = true;
@@ -278,7 +290,7 @@ int main(void)
     }
 
     leave = false;
-    assert(!thread_exists(h) && !threads[h_slot].heap_operation);
+    assert(!process_exists(h) && !threads[h_slot].heap_operation);
     kernel_current[0] = NULL;
 
     uint32_t overflow = create("O");
@@ -287,20 +299,20 @@ int main(void)
     threads[overflow_slot].on_core = true;
     ((uint8_t *)threads[overflow_slot].stack_limit)[0] = 0;
     kernel_pick_next();
-    assert(threads[overflow_slot].state == THREAD_UNUSED);
-    assert(!thread_exists(overflow));
-    assert(!thread_kill(overflow));
+    assert(threads[overflow_slot].state == PROCESS_UNUSED);
+    assert(!process_exists(overflow));
+    assert(!process_kill(overflow));
     assert(threads[overflow_slot].stack_limit);
     struct heap_info heap;
     kernel_heap_info(&heap);
-    assert(heap.quarantined == 0 && !threads[overflow_slot].stack_limit);
-    assert(!thread_kill(overflow));
+    assert(!threads[overflow_slot].stack_limit);
+    assert(!process_kill(overflow));
     kernel_current[0] = NULL;
 
     init_thread(&idle[0], "idle0", idle_stack[0], sizeof idle_stack[0], entry, NULL);
-    assert(thread_exists(idle[0].id));
-    assert(!thread_kill(idle[0].id));
-    assert(!thread_cancel(idle[0].id));
+    assert(process_exists(idle[0].id));
+    assert(!process_kill(idle[0].id));
+    assert(!process_cancel(idle[0].id));
 
     uint32_t e = create("E");
     unsigned e_slot = slot(e);
@@ -309,11 +321,11 @@ int main(void)
     core = 1;
     assert(thread_current_id() == e);
     core = 0;
-    assert(thread_kill(e));
+    assert(process_kill(e));
     core = 1;
-    assert(threads[e_slot].state == THREAD_EXITING);
+    assert(threads[e_slot].state == PROCESS_EXITING);
     assert(kernel_pick_next() == &idle[1]);
-    assert(!thread_exists(e));
+    assert(!process_exists(e));
 
     uint32_t f = create("F");
     unsigned f_slot = slot(f);
@@ -323,12 +335,12 @@ int main(void)
     leave = true;
     if (!setjmp(switched))
     {
-        thread_kill(f);
+        process_kill(f);
         assert(!"self kill did not switch away");
     }
 
     leave = false;
-    assert(!thread_exists(f));
+    assert(!process_exists(f));
 
     uint32_t service = kernel_service_create("service", entry, NULL, 256);
     assert(service && kernel_process_service(service));

@@ -49,21 +49,16 @@ uint32_t process_current_id(void)
 
 bool process_cancelled(void)
 {
-    return cancelled;
-}
-
-bool thread_cancelled(void)
-{
     worker_checks++;
-    return worker_cancelled || (stop_after_checks && worker_checks > stop_after_checks);
+    return cancelled || worker_cancelled || (stop_after_checks && worker_checks > stop_after_checks);
 }
 
-bool thread_exists(uint32_t id)
+bool process_exists(uint32_t id)
 {
     return id < 64 && alive[id];
 }
 
-uint32_t thread_spawn(const char *name, thread_entry_t entry, void *arg, size_t stack_size)
+uint32_t thread_spawn(const char *name, process_entry_t entry, void *arg, size_t stack_size)
 {
     assert(strncmp(name, "load", 4) == 0 && entry && arg && stack_size == WORKER_STACK && stack_size >= 512);
     if (created >= limit)
@@ -79,9 +74,9 @@ uint32_t thread_spawn(const char *name, thread_entry_t entry, void *arg, size_t 
     return id;
 }
 
-bool thread_cancel(uint32_t id)
+bool process_cancel(uint32_t id)
 {
-    bool existed = thread_exists(id);
+    bool existed = process_exists(id);
     alive[id] = false;
     return existed;
 }
@@ -159,7 +154,7 @@ int main(void)
     char *args[] = {"thread", "-n", "3"};
     assert(app_thread.entry(3, args) == EXIT_SUCCESS);
     assert(created == 3 && strstr(output, "3 worker") && strstr(output, "counter 0"));
-    assert(strstr(output, "f_counter 0.0000"));
+    assert(strstr(output, "f_counter 0.0, primes 0"));
     assert(!alive[10] && !alive[11] && !alive[12]);
 
     reset();
@@ -171,7 +166,7 @@ int main(void)
     initial_f_counts[2] = 3.75f;
     assert(app_thread.entry(3, args) == EXIT_SUCCESS);
     assert(strstr(output, "counter 31"));
-    assert(strstr(output, "f_counter 7.5000"));
+    assert(strstr(output, "f_counter 7.5, primes 0"));
 
     reset();
     initial_counts[0] = UINT32_MAX;
@@ -193,7 +188,7 @@ int main(void)
     stop_after_checks = 2;
     worker(&context);
     assert(context.counter == 2 * WORKER_BATCH);
-    assert(context.f_counter > 0.20f && context.f_counter < 0.21f);
+    assert(context.f_counter > 204.7f && context.f_counter < 204.9f);
     assert(worker_checks == 3 && tick_calls == 2);
 
     reset();
@@ -205,7 +200,7 @@ int main(void)
     worker_checks = 0;
     worker(&second);
     assert(context.counter == WORKER_BATCH && second.counter == WORKER_BATCH);
-    assert(context.f_counter > 0.10f && context.f_counter < 0.11f);
+    assert(context.f_counter > 102.3f && context.f_counter < 102.5f);
     assert(second.f_counter == context.f_counter);
 
     reset();

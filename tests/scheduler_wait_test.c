@@ -103,6 +103,18 @@ void arch_usbboot(void)
     abort();
 }
 
+int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
+{
+    (void)period;
+    (void)token;
+    return 1;
+}
+
+void arch_alarm_cancel(int32_t id)
+{
+    (void)id;
+}
+
 uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
 {
     (void)n;
@@ -137,10 +149,10 @@ static void entry(void *arg)
     (void)arg;
 }
 
-static struct thread_info snapshot(uint32_t id)
+static struct process_info snapshot(uint32_t id)
 {
-    struct thread_info info[KERNEL_MAX_THREAD_INFO];
-    unsigned count = kernel_thread_info(info, KERNEL_MAX_THREAD_INFO);
+    struct process_info info[KERNEL_MAX_PROCESS_INFO];
+    unsigned count = kernel_process_info(info, KERNEL_MAX_PROCESS_INFO);
     for (unsigned i = 0; i < count; i++)
     {
         if (info[i].id == id)
@@ -150,7 +162,7 @@ static struct thread_info snapshot(uint32_t id)
     }
 
     assert(!"missing thread");
-    return (struct thread_info){0};
+    return (struct process_info){0};
 }
 
 int main(void)
@@ -196,7 +208,7 @@ int main(void)
     now = 1400;
     init_thread(&threads[2], "C", stack_c, sizeof stack_c, entry, NULL);
     threads[2].ready_waiting = false;
-    threads[2].state = THREAD_BLOCKED;
+    threads[2].state = PROCESS_BLOCKED;
     int object;
     threads[2].waiting_for = &object;
     now = 1800;
@@ -207,16 +219,16 @@ int main(void)
     assert(snapshot(threads[2].id).cpu_wait_us == 100);
 
     threads[2].ready_waiting = false;
-    threads[2].state = THREAD_SLEEPING;
+    threads[2].state = PROCESS_SLEEPING;
     now = 2100;
     assert(snapshot(threads[2].id).cpu_wait_us == 0);
-    assert(thread_cancel(threads[2].id));
+    assert(process_cancel(threads[2].id));
     assert(threads[2].ready_waiting && threads[2].ready_since == 2100);
     now = 2200;
     assert(snapshot(threads[2].id).cpu_wait_us == 100);
 
     threads[2].ready_waiting = false;
-    threads[2].state = THREAD_SLEEPING;
+    threads[2].state = PROCESS_SLEEPING;
     threads[2].wake_tick = ticks;
     now = 2300;
     kernel_tick();
@@ -226,8 +238,8 @@ int main(void)
     init_thread(&idle[0], "idle0", stack_idle, sizeof stack_idle, idle_thread, NULL);
     idle[0].cpu_wait_us = 999;
     assert(snapshot(idle[0].id).idle && snapshot(idle[0].id).cpu_wait_us == 0);
-    assert(thread_is_idle(idle[0].id));
-    assert(!thread_is_idle(threads[0].id) && !thread_is_idle(0) && !thread_is_idle(99999));
+    assert(kernel_is_idle(idle[0].id));
+    assert(!kernel_is_idle(threads[0].id) && !kernel_is_idle(0) && !kernel_is_idle(99999));
     kernel_current[0] = &idle[0];
     idle[0].on_core = true;
     idle[0].cpu_us = 1000;
@@ -240,7 +252,7 @@ int main(void)
     idle[0].on_core = false;
     idle[0].cpu_us = 0;
 
-    threads[2].state = THREAD_EXITING;
+    threads[2].state = PROCESS_EXITING;
     threads[2].ready_waiting = true;
     assert(snapshot(threads[2].id).cpu_wait_us == 0);
 

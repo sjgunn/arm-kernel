@@ -141,13 +141,13 @@ bool process_command_line(uint32_t id, char *text, size_t size)
     return false;
 }
 
-unsigned kernel_thread_info(struct thread_info *info, unsigned max)
+unsigned kernel_process_info(struct process_info *info, unsigned max)
 {
     assert(max >= 6);
     thread_calls++;
-    info[0] = (struct thread_info){.id = 1, .name = "console", .state = THREAD_READY, .running = true, .core = 0, .cpu_us = 100000, .cpu_us_core = {100000, 0}, .stack_size = 2048, .stack_peak = 800};
-    info[1] = (struct thread_info){.id = 5, .name = "counter", .state = THREAD_SLEEPING, .core = 1, .cpu_us = 222222, .cpu_us_core = {0, 222222}, .stack_size = 2048, .stack_peak = 132, .heap_bytes = 44};
-    info[2] = (struct thread_info){.id = 6, .name = "worker", .state = THREAD_BLOCKED, .core = worker_core, .stack_size = 256, .stack_peak = 92, .cpu_us = worker_cpu_us, .cpu_wait_us = worker_wait_us, .age_us = worker_age_us};
+    info[0] = (struct process_info){.id = 1, .name = "console", .state = PROCESS_READY, .running = true, .core = 0, .cpu_us = 100000, .cpu_us_core = {100000, 0}, .stack_size = 2048, .stack_peak = 800};
+    info[1] = (struct process_info){.id = 5, .name = "counter", .state = PROCESS_SLEEPING, .core = 1, .cpu_us = 222222, .cpu_us_core = {0, 222222}, .stack_size = 2048, .stack_peak = 132, .heap_bytes = 44};
+    info[2] = (struct process_info){.id = 6, .name = "worker", .state = PROCESS_BLOCKED, .core = worker_core, .stack_size = 256, .stack_peak = 92, .cpu_us = worker_cpu_us, .cpu_wait_us = worker_wait_us, .age_us = worker_age_us};
     if (worker_core >= 0)
     {
         memcpy(info[2].cpu_us_core, worker_core_us, sizeof worker_core_us);
@@ -157,9 +157,9 @@ unsigned kernel_thread_info(struct thread_info *info, unsigned max)
     {
         info[2].cpu_us_core[0] = worker_cpu_us;
     }
-    info[3] = (struct thread_info){.id = 7, .name = "bad", .state = THREAD_EXITING, .core = 1, .stack_size = 512, .stack_peak = 512};
-    info[4] = (struct thread_info){.id = 2, .name = "idle0", .state = THREAD_READY, .running = true, .idle = true, .core = 0, .cpu_us = 850000, .cpu_us_core = {850000, 0}, .stack_size = 128, .stack_peak = 92, .cpu_wait_us = 999999};
-    info[5] = (struct thread_info){.id = 3, .name = "idle1", .state = THREAD_READY, .running = true, .idle = true, .core = 1, .cpu_us = 100000, .cpu_us_core = {0, 100000}, .stack_size = 128, .stack_peak = 92};
+    info[3] = (struct process_info){.id = 7, .name = "bad", .state = PROCESS_EXITING, .core = 1, .stack_size = 512, .stack_peak = 512};
+    info[4] = (struct process_info){.id = 2, .name = "idle0", .state = PROCESS_READY, .running = true, .idle = true, .core = 0, .cpu_us = 850000, .cpu_us_core = {850000, 0}, .stack_size = 128, .stack_peak = 92, .cpu_wait_us = 999999};
+    info[5] = (struct process_info){.id = 3, .name = "idle1", .state = PROCESS_READY, .running = true, .idle = true, .core = 1, .cpu_us = 100000, .cpu_us_core = {0, 100000}, .stack_size = 128, .stack_peak = 92};
     return thread_count;
 }
 
@@ -229,15 +229,15 @@ static bool line_has(const char *line, const char *text)
 
 static void sample(struct task_table *table)
 {
-    table->count = kernel_thread_info(table->info, KERNEL_MAX_THREAD_INFO);
+    table->count = kernel_process_info(table->info, KERNEL_MAX_PROCESS_INFO);
     kernel_load_info(&table->load);
 }
 
 int main(void)
 {
     cpu = (struct cpu_info){.chip = "RP2350", .core = "Cortex-M33", .board = "pico2", .serial = "E660123456789ABC", .clock_hz = 350000000, .cores = 2, .ram_bytes = 520 * 1024, .static_ram_bytes = 51000, .scratch_ram_bytes = 8192};
-    heap = (struct heap_info){.size = 211000, .used = 8192, .stacks = 6144, .dmesg_bytes = 32000, .quarantined = 512, .kernel_stack_size = 4096, .kernel_stack_peak = 640};
-    load = (struct kernel_load){.ticks = 1000, .idle = {0, 0}, .idle_us = {500000, 250000}};
+    heap = (struct heap_info){.size = 211000, .used = 8192, .stacks = 6144, .dmesg_bytes = 32000, .kernel_stack_size = 4096, .kernel_stack_peak = 640};
+    load = (struct kernel_load){.ticks = 1000, .idle_us = {500000, 250000}};
     char *top_args[] = {"top"};
     struct process_context context = {.argc = 1, .argv = top_args};
     struct task_table table = {0};
@@ -293,8 +293,6 @@ int main(void)
 
     reset();
     load.ticks = 2000;
-    load.idle[0] = 1500;
-    load.idle[1] = 1250;
     load.idle_us[0] = 1500000;
     load.idle_us[1] = 1250000;
     worker_cpu_us += 100000;
@@ -426,13 +424,13 @@ int main(void)
     worker_command = NULL;
     struct task_table tree = {0};
     tree.count = 7;
-    tree.info[0] = (struct thread_info){.id = 103, .process_id = 100, .parent_id = 102, .name = "grand", .core = -1};
-    tree.info[1] = (struct thread_info){.id = 102, .process_id = 100, .parent_id = 100, .name = "child", .core = -1};
-    tree.info[2] = (struct thread_info){.id = 104, .process_id = 100, .parent_id = 100, .name = "sibling", .core = -1};
-    tree.info[3] = (struct thread_info){.id = 100, .process_id = 100, .name = "root", .core = -1};
-    tree.info[4] = (struct thread_info){.id = 200, .process_id = 200, .name = "other", .core = -1};
-    tree.info[5] = (struct thread_info){.id = 105, .process_id = 100, .parent_id = 999, .name = "orphan", .core = -1};
-    tree.info[6] = (struct thread_info){.id = 300, .name = "idle2", .idle = true, .core = -1};
+    tree.info[0] = (struct process_info){.id = 103, .process_id = 100, .parent_id = 102, .name = "grand", .core = -1};
+    tree.info[1] = (struct process_info){.id = 102, .process_id = 100, .parent_id = 100, .name = "child", .core = -1};
+    tree.info[2] = (struct process_info){.id = 104, .process_id = 100, .parent_id = 100, .name = "sibling", .core = -1};
+    tree.info[3] = (struct process_info){.id = 100, .process_id = 100, .name = "root", .core = -1};
+    tree.info[4] = (struct process_info){.id = 200, .process_id = 200, .name = "other", .core = -1};
+    tree.info[5] = (struct process_info){.id = 105, .process_id = 100, .parent_id = 999, .name = "orphan", .core = -1};
+    tree.info[6] = (struct process_info){.id = 300, .name = "idle2", .idle = true, .core = -1};
     render(&tree);
     const char *root = strstr(output, "root");
     const char *child = strstr(output, "child");
@@ -454,8 +452,8 @@ int main(void)
 
     reset();
     worker_command = "worker --mode=very-long-argument-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
-    tree.info[0] = (struct thread_info){.id = 6, .process_id = 100, .parent_id = 100, .name = "worker", .core = -1};
-    tree.info[1] = (struct thread_info){.id = 100, .process_id = 100, .name = "root", .core = -1};
+    tree.info[0] = (struct process_info){.id = 6, .process_id = 100, .parent_id = 100, .name = "worker", .core = -1};
+    tree.info[1] = (struct process_info){.id = 100, .process_id = 100, .name = "root", .core = -1};
     tree.count = 2;
     render(&tree);
     worker = strstr(output, "worker");
@@ -468,7 +466,7 @@ int main(void)
     tree.count = 10;
     for (unsigned i = 0; i < tree.count; i++)
     {
-        tree.info[i] = (struct thread_info){.id = 1000 + i, .process_id = 1000, .parent_id = i ? 1000 + i - 1 : 0, .name = "deep", .core = -1};
+        tree.info[i] = (struct process_info){.id = 1000 + i, .process_id = 1000, .parent_id = i ? 1000 + i - 1 : 0, .name = "deep", .core = -1};
     }
 
     build_tree(&tree);
@@ -485,8 +483,8 @@ int main(void)
     }
 
     tree.count = 2;
-    tree.info[0] = (struct thread_info){.id = 1, .parent_id = 2, .name = "cycleA", .core = -1};
-    tree.info[1] = (struct thread_info){.id = 2, .parent_id = 1, .name = "cycleB", .core = -1};
+    tree.info[0] = (struct process_info){.id = 1, .parent_id = 2, .name = "cycleA", .core = -1};
+    tree.info[1] = (struct process_info){.id = 2, .parent_id = 1, .name = "cycleB", .core = -1};
     build_tree(&tree);
     assert(tree.order[0] == 0 && tree.order[1] == 1);
     assert(tree.parent[0] == 2 && tree.parent[1] == 0);

@@ -77,10 +77,16 @@ void console_printf(const char *format, ...)
 // Stand-ins for the kernel. There is one app thread at a time, and it runs
 // only when the test calls run_app().
 static struct thread the_thread;
-static thread_entry_t process_thread_entry;
+static process_entry_t process_thread_entry;
 static void *process_thread_arg;
 static bool alive;
 static bool cancel_requested;
+static bool scheduler_started;
+
+bool kernel_started(void)
+{
+    return scheduler_started;
+}
 
 uint32_t process_current_id(void)
 {
@@ -100,35 +106,35 @@ uint32_t process_create_sized(const char *name, process_entry_t entry, void *arg
     return the_thread.id;
 }
 
-bool thread_exists(uint32_t id)
+bool process_exists(uint32_t id)
 {
     return alive && id == the_thread.id;
 }
 
-bool thread_cancel(uint32_t id)
+bool process_cancel(uint32_t id)
 {
-    cancel_requested = thread_exists(id);
+    cancel_requested = process_exists(id);
     return cancel_requested;
 }
 
-bool thread_cancel_requested(uint32_t id)
+bool process_cancel_requested(uint32_t id)
 {
-    return thread_exists(id) && cancel_requested;
+    return process_exists(id) && cancel_requested;
 }
 
-bool thread_is_idle(uint32_t id)
+bool kernel_is_idle(uint32_t id)
 {
     return id == 2 || id == 3;
 }
 
-bool thread_cancelled(void)
+bool process_cancelled(void)
 {
     return cancel_requested;
 }
 
-bool thread_kill(uint32_t id)
+bool process_kill(uint32_t id)
 {
-    bool existed = thread_exists(id);
+    bool existed = process_exists(id);
     alive = false;
     return existed;
 }
@@ -204,18 +210,25 @@ static int shell_entry(int argc, char **argv)
 }
 
 const struct process app_help = {.name = "help", .shell = true, .entry = shell_entry};
-const struct process app_run = {.name = "run"};
-const struct process app_attach = {.name = "attach"};
-const struct process app_kill = {.name = "kill"};
-const struct process process_blink = {.name = "blink"};
-const struct process app_reboot = {.name = "reboot"};
-const struct process app_usbboot = {.name = "usbboot"};
+static int unused_entry(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return 0;
+}
+
+const struct process app_run = {.name = "run", .entry = unused_entry};
+const struct process app_attach = {.name = "attach", .entry = unused_entry};
+const struct process app_kill = {.name = "kill", .entry = unused_entry};
+const struct process app_blink = {.name = "blink", .entry = unused_entry};
+const struct process app_reboot = {.name = "reboot", .entry = unused_entry};
+const struct process app_usbboot = {.name = "usbboot", .entry = unused_entry};
 const struct process process_thread = {.name = "thread"};
 const struct process process_heap = {.name = "heap"};
-const struct process app_dmesg = {.name = "dmesg"};
+const struct process app_dmesg = {.name = "dmesg", .entry = unused_entry};
 const struct process app_bench = {.name = "bench", .singleton = true};
-const struct process app_test = {.name = "test"};
-const struct process app_shared = {.name = "shared"};
+const struct process app_test = {.name = "test", .entry = unused_entry};
+const struct process app_shared = {.name = "shared", .entry = unused_entry};
 static int startup_entry(int argc, char **argv)
 {
     (void)argc;
@@ -224,7 +237,7 @@ static int startup_entry(int argc, char **argv)
 }
 
 const struct process app_startup = {.name = "startup", .shell = true, .entry = startup_entry};
-const struct process app_thread = {.name = "thread"};
+const struct process app_thread = {.name = "thread", .entry = unused_entry};
 static int invoked;
 
 static int invoke_entry(int argc, char **argv)
@@ -234,6 +247,17 @@ static int invoke_entry(int argc, char **argv)
 }
 
 const struct process app_watch = {.name = "watch", .entry = invoke_entry};
+
+static const struct process *const test_processes[] = {
+    &app_attach, &app_counter, &app_dmesg, &app_help, &app_kill,
+    &app_reboot, &app_run, &app_shared, &app_startup, &app_test,
+    &app_thread, &app_top, &app_usbboot, &app_watch, &app_blink,
+};
+
+static bool register_processes(void)
+{
+    return process_register(test_processes, sizeof test_processes / sizeof test_processes[0]);
+}
 
 // Start an app as the console thread would, ending the one before it.
 static uint32_t start(char *name, bool in_foreground)
@@ -277,6 +301,17 @@ static bool attach(uint32_t id)
 
 int main(void)
 {
+    assert(!process_name_at(0) && !process_known("top"));
+    assert(!process_register(NULL, 1));
+    const struct process invalid = {.name = "invalid"};
+    const struct process *invalid_list[] = {&invalid};
+    assert(!process_register(invalid_list, 1));
+    const struct process *duplicate[] = {&app_top, &app_top};
+    assert(!process_register(duplicate, 2));
+    scheduler_started = true;
+    assert(!register_processes());
+    scheduler_started = false;
+    assert(register_processes());
     char formatted[8];
     process_format_args(1, NULL, formatted, sizeof formatted);
     assert(strcmp(formatted, "no args") == 0);
@@ -285,7 +320,7 @@ int main(void)
     assert(strcmp(formatted, "args on") == 0);
     assert(find_process("help") && find_process("top") && find_process("usbboot") && find_process("reboot") && find_process("dmesg") &&
            find_process("run") && find_process("attach") && find_process("kill") && find_process("startup") && find_process("shared") && find_process("thread"));
-    assert(!find_process("blink") && !find_process("bench") && find_process("counter"));
+    assert(find_process("blink") && !find_process("bench") && find_process("counter"));
     assert(process_known("watch") && !process_known("missing"));
     assert(process_shell("startup") && process_shell("help") && !process_shell("counter"));
     assert(strcmp(process_name_at(0), "attach") == 0);
@@ -315,8 +350,7 @@ int main(void)
     uint32_t previous = generation;
     assert(type('x'));
     assert(strcmp(run_app(), "hello\n") == 0 && key_read == 'x');
-    int exit_code = -1;
-    assert(process_exit_code(id, &exit_code) && exit_code == 0);
+    assert(find_session(id) && find_session(id)->finished);
     assert(type(0x03) && cancel_requested && process_foreground_running());
     console_lock();
     process_poll();
@@ -425,6 +459,7 @@ int main(void)
     console_unlock();
 
     memset(process_state(), 0, sizeof *process_state());
+    assert(register_processes());
     uint32_t ids[KERNEL_MAX_PROCESSES];
     char *top_args[] = {"top"};
     console_lock();

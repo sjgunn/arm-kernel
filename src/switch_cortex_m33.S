@@ -21,6 +21,10 @@
     .global isr_pendsv
     .type isr_pendsv, %function
     .thumb_func
+/**
+ * @brief Save the outgoing context, select the next thread, and restore it.
+ * @returns Exception return to the incoming thread.
+ */
 isr_pendsv:
     // ---- Save the outgoing thread (skipped on the very first switch) ----
     ldr     r1, =(SIO_BASE + SIO_CPUID_OFFSET)
@@ -79,6 +83,10 @@ isr_pendsv:
     .global isr_svcall
     .type isr_svcall, %function
     .thumb_func
+/**
+ * @brief Pass the interrupted register frame to kernel_svcall.
+ * @returns Exception return with the SVC result in r0.
+ */
 isr_svcall:
     // Preserve exception return and align MSP for the C call.
     push    {r4, lr}

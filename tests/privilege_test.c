@@ -7,6 +7,7 @@
 static bool privileged = true;
 static unsigned calls, switches;
 static bool selected_privilege;
+static unsigned alarm_period, alarm_token, alarm_cancelled;
 
 void *arch_init_stack(void *top, void (*entry)(void *), void *arg)
 {
@@ -92,6 +93,19 @@ bool arch_flash_contains(uintptr_t address, size_t size)
 void arch_usbboot(void)
 {
     abort();
+}
+
+int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
+{
+    alarm_period = period;
+    alarm_token = token;
+    return 1;
+}
+
+void arch_alarm_cancel(int32_t id)
+{
+    assert(id == 1);
+    alarm_cancelled++;
 }
 
 uintptr_t arch_syscall(enum kernel_syscall n, uintptr_t a, uintptr_t b, uintptr_t c)
@@ -185,13 +199,13 @@ int main(void)
     unsigned before = switches;
     mutex->owner = &threads[1];
     assert(kernel_syscall(KERNEL_SYSCALL_MUTEX_LOCK, (uintptr_t)mutex, 0, 0) == 0);
-    assert(threads[0].state == THREAD_BLOCKED && switches == before + 1);
+    assert(threads[0].state == PROCESS_BLOCKED && switches == before + 1);
     mutex->owner = NULL;
     assert(kernel_syscall(KERNEL_SYSCALL_MUTEX_LOCK_CANCELABLE, (uintptr_t)mutex, 0, 0) == 1);
     kernel_mutex_unlock(mutex);
 
     assert(kernel_syscall(KERNEL_SYSCALL_SEMAPHORE_WAIT, (uintptr_t)semaphore, 0, 0) == 0);
-    assert(threads[0].state == THREAD_BLOCKED && switches == before + 2);
+    assert(threads[0].state == PROCESS_BLOCKED && switches == before + 2);
     kernel_semaphore_signal(semaphore);
     assert(kernel_syscall(KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE, (uintptr_t)semaphore, 0, 0) == 1);
 
@@ -203,14 +217,12 @@ int main(void)
     assert(process_storage() == NULL);
     kernel_free(allocation);
     assert(threads[0].heap_bytes == 0);
-    assert(!thread_create("legacy", entry, NULL));
 
     thread_yield();
     assert(switches == before + 3);
     thread_sleep(10);
-    assert(threads[0].state == THREAD_SLEEPING && switches == before + 4);
+    assert(threads[0].state == PROCESS_SLEEPING && switches == before + 4);
     assert(kernel_ticks() == 0 && kernel_started() == false);
-    assert(kernel_idle_ticks(0) == 0 && kernel_idle_ticks(KERNEL_CORES) == 0);
 
     struct kernel_load load;
     kernel_load_info(&load);
@@ -256,13 +268,26 @@ int main(void)
     assert(info[3].id == grandchild && info[3].process_id == parent && info[3].parent_id == worker_id);
     assert(process_cancel(worker_id));
 
+    uint32_t alarm = kernel_alarm_create(250);
+    assert(alarm && alarm == alarm_token && alarm_period == 250);
+    assert(!kernel_alarm_create(0) && !kernel_alarm_create(60001));
+    assert(kernel_alarm_wait_impl(alarm) == 0 && threads[0].state == PROCESS_BLOCKED);
+    assert(kernel_alarm_fired(alarm + 1) == 0);
+    assert(kernel_alarm_fired(alarm) == -250000);
+    assert(kernel_alarm_wait(alarm));
+    assert(kernel_alarm_cancel(alarm) && alarm_cancelled == 1);
+    assert(!kernel_alarm_wait(alarm) && kernel_alarm_fired(alarm) == 0);
+    alarm = kernel_alarm_create(100);
+    assert(alarm);
+
     assert(kernel_syscall(999, 0, 0, 0) == 0);
     assert(kernel_message_read(&position, &message) && strcmp(message.text, "unknown syscall") == 0);
 
     before = switches;
     assert(kernel_syscall(KERNEL_SYSCALL_EXIT, 0, 0, 0) == 0);
-    assert(threads[0].state == THREAD_UNUSED && switches == before + 1);
-    threads[0].state = THREAD_READY;
+    assert(threads[0].state == PROCESS_UNUSED && switches == before + 1);
+    assert(!find_alarm(alarm) && alarm_cancelled == 2);
+    threads[0].state = PROCESS_READY;
 
     privileged = true;
     threads[0].stack_limit = real_stack;

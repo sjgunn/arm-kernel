@@ -1,0 +1,90 @@
+# Changelog
+
+## 1.01 - current main
+
+### Kernel and protection
+
+- Dropped RP2040 and RP2350 RISC-V support; the current target is the RP2350
+  Arm Cortex-M33, with Pico 2 as the default board.
+- Added privileged kernel and idle contexts, unprivileged application
+  processes, and an SVC boundary for controlled kernel operations.
+- Added MPU protection for flash, the current process stack and heap, and
+  fixed shared RAM. Stacks and heaps are non-executable; `PSPLIM` and stack
+  checks detect overflow.
+- Added private process arenas allocated on demand, with separate stacks and
+  process-owned heaps. Arenas are reusable after their process leaves its core.
+- Added process IDs and lifecycle APIs, a trusted console service, and
+  process-owned resource cleanup. Known faults terminate the affected process
+  and are logged instead of stopping the whole kernel.
+- Added nested threads: a thread can spawn another thread in the same process,
+  sharing its heap and permissions while retaining its own stack. Scheduler
+  snapshots report the process ID and immediate parent thread ID.
+- Added process-owned repeating hardware alarms. The callback wakes a waiter;
+  it does not execute application code in interrupt context.
+- Mapped GPIO IO/PADS registers and atomic aliases as device memory and enabled
+  the RP2350 GPIO coprocessor on both cores so applications can use native SDK
+  GPIO calls without an SVC per toggle.
+- Removed legacy thread aliases and raw-pointer creation APIs, legacy idle-tick
+  samples, and quarantine accounting. CPU reporting uses measured idle
+  microseconds per core.
+
+### Console and apps
+
+- Added 25-command console history, cursor editing with Left/Right and
+  Home/End, Backspace/Delete, and common Ctrl shortcuts. Up/Down restores the
+  draft when returning from history.
+- Added `watch` to repeat a command in the same process; it owns terminal
+  clearing and DEC2026 framing. The interval is an integer number of
+  milliseconds.
+- Added `shared` to display the shared-value dictionary as a framed table,
+  including index, key, type, length/capacity, update count, age and value/hex.
+- Added `startup` to list, add, delete, enable and disable startup commands.
+  Up to 16 entries persist in the final 4 KiB flash sector and launch in index
+  order at boot. The former second-last sector is ignored; there is no backup
+  sector if a flash write is interrupted.
+- Added `test` for stack overflow, illegal memory access, divide by zero, and
+  shared-value publication. Oversized shared writes are rejected.
+- Updated `top` to show nested threads beneath their parent, fit long command
+  lines to the 128-column frame, and report CPU usage across both cores.
+- Updated `thread` to run real nested workers with independent counters;
+  it also exercises floating-point work and prime checks.
+- Reworked `blink` as a foreground/background process with a sleep mode and
+  an optional `--alarm` hardware-timer mode. The app owns the LED state.
+- Changed USB stdio identification to `PICO RP2350 Kernel Console`, retaining
+  USB ID `2e8a:0009`.
+- Moved command registration to `main.c`; registration validates command names
+  and entry points before the scheduler starts. Boot diagnostics list the
+  registered commands and wrap to the visible terminal width.
+- The former optional demo and its `MULTI_DEMO` option are gone. The old
+  `bench`, `heap` and standalone `float` apps are not part of the current
+  target.
+
+### Shared memory and documentation
+
+- Added a kernel-managed shared-value dictionary with SVC-backed register,
+  publish, read, snapshot and pool-info operations. It supports scalar types,
+  strings and byte arrays, packed headers, timestamps, indexes and per-key
+  update counts.
+- Added process-owned heap allocation and cleanup, mutex reclamation, and
+  fault-isolation diagnostics; removed the sticky overflow/fault states.
+- Added documentation and formatting conventions for the core sources and
+  rewrote the README around the current implementation.
+
+## 1.00 - branch `v0.1`
+
+The original snapshot is identified as `MTech MCU Kernel Version 1.00` in
+its boot output. The branch is named `v0.1`.
+
+- Supported both RP2040 (Cortex-M0+) and RP2350 (Arm Cortex-M33), with
+  separate context-switch implementations.
+- Provided a two-core, preemptive round-robin thread scheduler with 32 slots,
+  1 ms SysTick scheduling, sleep/yield, mutexes, semaphores and heap-backed
+  thread stacks.
+- Started a console thread and a blink app at boot; console input used UART0
+  with optional USB stdio.
+- Included foreground/background app launching, input routing, graceful and
+  forced cancellation, and shell commands such as `help`, `run`, `attach`,
+  `kill`, `reboot` and `usbboot`.
+- Included `top`, `threads`, `status`, `dmesg`, `counter`, `blink`,
+  `thread test`, `float`, `bench`, `heap` and an optional demo workload.
+- Included kernel messages, heap and stack accounting, and boot diagnostics.
