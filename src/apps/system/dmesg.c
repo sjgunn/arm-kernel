@@ -1,6 +1,6 @@
-#include "../process.h"
-#include "../kernel.h"
 #include <stdlib.h>
+#include "../../process.h"
+#include "../../kernel.h"
 
 #define CATEGORY_COLOR "\x1b[38;5;208m"
 #define TIME_COLOR "\x1b[32m"
@@ -11,12 +11,10 @@
 
 // Split each line at the colon: process_printf() accepts 159 characters, and
 // the longest category, text and colors together would exceed that.
-_Static_assert(sizeof("[4294967.295] ") - 1 + sizeof(TIME_COLOR) - 1 + sizeof(RESET_COLOR) - 1 +
-                       sizeof(CATEGORY_COLOR) - 1 + sizeof(RESET_COLOR) - 1 + sizeof(": ") - 1 + KERNEL_MESSAGE_CATEGORY_SIZE - 1 <=
-                   159,
-               "the dmesg prefix must fit in one process_printf()");
-_Static_assert(sizeof(CRITICAL_COLOR) - 1 + sizeof(RESET_COLOR) - 1 + sizeof("\n") - 1 + KERNEL_MESSAGE_TEXT_SIZE - 1 <= 159,
-               "the dmesg message must fit in one process_printf()");
+_Static_assert(sizeof("[4294967.295] ") - 1 + sizeof(TIME_COLOR) - 1 + sizeof(RESET_COLOR) - 1 + sizeof(CATEGORY_COLOR) - 1 + sizeof(RESET_COLOR) - 1 + sizeof(": ") - 1 + KERNEL_MESSAGE_CATEGORY_SIZE - 1 <= 159, "the dmesg prefix must fit in one process_printf()");
+_Static_assert(sizeof(CRITICAL_COLOR) - 1 + sizeof(RESET_COLOR) - 1 + sizeof("\n") - 1 + KERNEL_MESSAGE_TEXT_SIZE - 1 <= 159, "the dmesg message must fit in one process_printf()");
+
+const struct process app_dmesg;
 
 static const char *severity_color(enum severity severity)
 {
@@ -36,11 +34,6 @@ static const char *severity_color(enum severity severity)
     }
 }
 
-// Prints every message in the kernel's message buffer, oldest first:
-//
-//   [    0.000] kernel: started
-//
-// The time is in seconds since the kernel started.
 static int main(int argc, char **argv)
 {
     (void)argv;

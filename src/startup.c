@@ -6,13 +6,16 @@
 #include "kernel.h"
 #include "process.h"
 
-#define STARTUP_MAGIC 0x53545550u                                                                       // Startup flash format identifier.
+#define STARTUP_MAGIC 0x53545551u                                                                       // Startup flash format identifier for 200-character commands.
+#define STARTUP_OLD_MAGIC 0x53545550u                                                                   // Earlier format is ignored without a warning.
 #define STARTUP_PADDING (STARTUP_IMAGE_BYTES - 12 - STARTUP_MAX_ENTRIES * sizeof(struct startup_entry)) // Padding to whole flash pages.
 
 #ifdef PICO_ON_DEVICE
 #include "hardware/flash.h"
 #include "hardware/regs/addressmap.h"
 #include "pico/flash.h"
+
+#define STARTUP_FLASH_OFFSET (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE) // Final flash sector, separate from the firmware image.
 #endif
 
 /**
@@ -30,6 +33,7 @@ struct startup_image
 _Static_assert(sizeof(struct startup_entry) == STARTUP_COMMAND_SIZE + 2, "startup entries must be packed");
 _Static_assert(sizeof(struct startup_image) == STARTUP_IMAGE_BYTES, "startup image must fill whole flash pages");
 _Static_assert(STARTUP_IMAGE_BYTES % 256 == 0, "startup image must be page aligned");
+_Static_assert(STARTUP_IMAGE_BYTES <= 4096, "startup image must fit in one flash sector");
 
 static struct startup_image config;  // Validated configuration cached in RAM.
 static struct startup_image pending; // Candidate image written to flash on the next save.
@@ -54,7 +58,7 @@ static int startup_split(char *command, char **argv);
  */
 static const struct startup_image *startup_flash_image(void)
 {
-    return (const struct startup_image *)(XIP_BASE + PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE);
+    return (const struct startup_image *)(XIP_BASE + STARTUP_FLASH_OFFSET);
 }
 
 /**
@@ -65,7 +69,7 @@ static const struct startup_image *startup_flash_image(void)
 static void __no_inline_not_in_flash_func(startup_flash_program)(void *arg)
 {
     const struct startup_image *image = arg;
-    uint32_t offset = PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE;
+    uint32_t offset = STARTUP_FLASH_OFFSET;
     flash_range_erase(offset, FLASH_SECTOR_SIZE);
     flash_range_program(offset, (const uint8_t *)image, STARTUP_IMAGE_BYTES);
 }
@@ -85,7 +89,7 @@ bool startup_flash_write(struct startup_image *image);
 #endif
 
 /**
- * @brief Calculate the CRC32 of the serialized startup header and entries.
+ * @brief Calculate CRC32 of the serialized startup header and entries.
  * @param image Startup image to validate or write.
  * @returns CRC32 of the serialized header and entries.
  */
@@ -249,7 +253,7 @@ bool startup_init(void)
         memcpy(&config, image, sizeof config);
     }
 
-    else if (!startup_blank(image))
+    else if (image->magic != STARTUP_OLD_MAGIC && !startup_blank(image))
     {
         kernel_message("startup", SEVERITY_WARNING, "Invalid flash configuration; using an empty configuration");
     }
@@ -457,12 +461,7 @@ void startup_run(void)
         else
         {
             uint32_t id = process_launch(argv[0], argc, argv, false, true);
-            if (id)
-            {
-                kernel_message("startup", SEVERITY_NORMAL, "Started %s (pid %lu)", entry->command, (unsigned long)id);
-            }
-
-            else
+            if (!id)
             {
                 kernel_message("startup", SEVERITY_WARNING, "Could not start %s", entry->command);
             }

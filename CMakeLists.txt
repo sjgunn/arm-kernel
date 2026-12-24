@@ -22,19 +22,21 @@ add_executable(rp2350_kernel
     src/console.c
     src/process.c
     src/startup.c
-    src/apps/help.c
-    src/apps/top.c
-    src/apps/usbboot.c
-    src/apps/reboot.c
-    src/apps/dmesg.c
-    src/apps/kill.c
+    src/apps/system/help.c
+    src/apps/system/top.c
+    src/apps/system/usbboot.c
+    src/apps/system/reboot.c
+    src/apps/system/dmesg.c
+    src/apps/system/kill.c
+    src/apps/system/run.c
+    src/apps/system/attach.c
+    src/apps/system/shared.c
+    src/apps/system/startup.c
+    src/apps/system/watch.c
+    src/apps/drivers/hx711.c
+    src/apps/drivers/max31865.c
     src/apps/counter.c
-    src/apps/run.c
-    src/apps/attach.c
     src/apps/test.c
-    src/apps/shared.c
-    src/apps/startup.c
-    src/apps/watch.c
     src/apps/thread.c
     src/apps/blink.c
 )
@@ -98,6 +100,8 @@ target_link_libraries(rp2350_kernel
     hardware_timer
     hardware_watchdog
     hardware_flash
+    hardware_pio
+    hardware_spi
     pico_flash
 )
 
@@ -114,4 +118,19 @@ target_compile_definitions(rp2350_kernel PRIVATE
 )
 
 # Produce rp2350_kernel.uf2 for drag-and-drop flashing
+if(PICO_RP2350_A2_SUPPORTED)
+    if(NOT DEFINED PICO_FLASH_SIZE_BYTES)
+        message(FATAL_ERROR "rp2350_kernel needs the board flash size to reserve startup and UF2 blocks")
+    endif()
+    math(EXPR RP2350_KERNEL_FLASH_SIZE "${PICO_FLASH_SIZE_BYTES}")
+    if(RP2350_KERNEL_FLASH_SIZE LESS 131072)
+        message(FATAL_ERROR "rp2350_kernel needs at least 128 KiB flash to reserve startup and UF2 blocks")
+    endif()
+    math(EXPR RP2350_KERNEL_FLASH_REMAINDER "${RP2350_KERNEL_FLASH_SIZE} % 65536")
+    if(NOT RP2350_KERNEL_FLASH_REMAINDER EQUAL 0)
+        message(FATAL_ERROR "rp2350_kernel needs 64 KiB-aligned flash to reserve startup and UF2 blocks")
+    endif()
+    math(EXPR RP2350_KERNEL_UF2_ABS_BLOCK "0x10000000 + ${RP2350_KERNEL_FLASH_SIZE} - 65536 - 256" OUTPUT_FORMAT HEXADECIMAL)
+    set_property(TARGET rp2350_kernel PROPERTY PICOTOOL_EXTRA_UF2_ARGS "--abs-block;${RP2350_KERNEL_UF2_ABS_BLOCK}")
+endif()
 pico_add_extra_outputs(rp2350_kernel)

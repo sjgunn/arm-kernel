@@ -96,6 +96,7 @@ struct kernel_alarm
 
 static struct kernel_alarm alarms[KERNEL_ALARMS]; // Process-owned repeating hardware alarm descriptors.
 static uint32_t last_alarm_id;                    // Last generated alarm token.
+static uint32_t pio_owner[KERNEL_MAX_PIO];        // Owning process IDs, indexed by PIO handle minus one.
 static struct thread idle[KERNEL_CORES];          // Whether this entry is a kernel idle thread.
 static uint8_t idle_stack[KERNEL_CORES][IDLE_STACK_SIZE] __attribute__((aligned(8)));
 static unsigned last_slot = KERNEL_MAX_PROCESSES - 1;           // Round-robin cursor shared by both cores.
@@ -300,6 +301,15 @@ static bool release_process_mutexes(struct thread *t)
     bool woke = false;
     if (t && t->process_owner)
     {
+        for (unsigned i = 0; i < KERNEL_MAX_PIO; i++)
+        {
+            if (pio_owner[i] == t->process_id)
+            {
+                arch_pio_close(i + 1);
+                pio_owner[i] = 0;
+            }
+        }
+
         for (unsigned i = 0; i < KERNEL_ALARMS; i++)
         {
             struct kernel_alarm *alarm = &alarms[i];
@@ -327,6 +337,100 @@ static bool release_process_mutexes(struct thread *t)
     }
 
     return woke;
+}
+
+/**
+ * @brief Implement process-owned PIO allocation in privileged context.
+ * @param config Flash-resident program and state-machine configuration.
+ * @returns Nonzero handle, or zero when unavailable.
+ */
+static uint32_t kernel_pio_open_impl(const struct kernel_pio_config *config)
+{
+    struct thread *caller = self();
+    if (!caller || !caller->process_id || !config)
+    {
+        return 0;
+    }
+
+    struct kernel_pio_config copy;
+    memcpy(&copy, config, sizeof copy);
+    if (!copy.instructions || !copy.length || copy.length > 32 || copy.origin < -1 || copy.origin >= 32 ||
+        copy.set_pin == copy.in_pin || !copy.push_threshold || copy.push_threshold > 32 ||
+        copy.initial_x > 31 || !copy.clock_div || !arch_flash_contains((uintptr_t)copy.instructions, copy.length * sizeof(uint16_t)))
+    {
+        return 0;
+    }
+
+    uint32_t lock = arch_lock();
+    uint32_t handle = arch_pio_open(&copy);
+    if (handle && handle <= KERNEL_MAX_PIO)
+    {
+        pio_owner[handle - 1] = caller->process_id;
+    }
+
+    else
+    {
+        handle = 0;
+    }
+
+    arch_unlock(lock);
+    return handle;
+}
+
+/**
+ * @brief Implement process-owned PIO FIFO reads in privileged context.
+ * @param handle Process-owned PIO handle.
+ * @param value Destination for the FIFO word.
+ * @returns True when a word was read, false if empty or invalid.
+ */
+static bool kernel_pio_read_impl(uint32_t handle, uint32_t *value)
+{
+    struct thread *caller = self();
+    if (!caller || !caller->process_id || !handle || handle > KERNEL_MAX_PIO || !value)
+    {
+        return false;
+    }
+
+    uint32_t lock = arch_lock();
+    if (pio_owner[handle - 1] != caller->process_id)
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    bool available = arch_pio_read(handle, value);
+    arch_unlock(lock);
+    return available;
+}
+
+/**
+ * @brief Implement process-owned PIO release in privileged context.
+ * @param handle Process-owned PIO handle.
+ * @returns True when released, false if invalid or already closed.
+ */
+static bool kernel_pio_close_impl(uint32_t handle)
+{
+    struct thread *caller = self();
+    if (!caller || !caller->process_id || !handle || handle > KERNEL_MAX_PIO)
+    {
+        return false;
+    }
+
+    uint32_t lock = arch_lock();
+    if (pio_owner[handle - 1] != caller->process_id)
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    bool closed = arch_pio_close(handle);
+    if (closed)
+    {
+        pio_owner[handle - 1] = 0;
+    }
+
+    arch_unlock(lock);
+    return closed;
 }
 
 /**
@@ -2984,12 +3088,78 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
     case KERNEL_SYSCALL_ALARM_CANCEL:
         return kernel_alarm_cancel_impl(a);
 
+    case KERNEL_SYSCALL_PIO_OPEN:
+        if (a && process_writable(caller, a, sizeof(struct kernel_pio_config)))
+        {
+            return kernel_pio_open_impl((const struct kernel_pio_config *)a);
+        }
+
+        return 0;
+
+    case KERNEL_SYSCALL_PIO_READ:
+        if (b && process_writable(caller, b, sizeof(uint32_t)))
+        {
+            return kernel_pio_read_impl(a, (uint32_t *)b);
+        }
+
+        return false;
+
+    case KERNEL_SYSCALL_PIO_CLOSE:
+        return kernel_pio_close_impl(a);
+
+    case KERNEL_SYSCALL_SPI_INIT:
+        return arch_spi_init(a, b);
+
+    case KERNEL_SYSCALL_SPI_DEINIT:
+        return arch_spi_deinit(a);
+
+    case KERNEL_SYSCALL_SPI_SET_BAUDRATE:
+        return arch_spi_set_baudrate(a, b);
+
+    case KERNEL_SYSCALL_SPI_GET_BAUDRATE:
+        return arch_spi_get_baudrate(a);
+
     default:
         kernel_message_text_impl("syscall", SEVERITY_WARNING, "unknown syscall");
         break;
     }
 
     return 0; // 0.
+}
+
+uint32_t kernel_pio_open(const struct kernel_pio_config *config)
+{
+    return arch_privileged() ? kernel_pio_open_impl(config) : CALL(PIO_OPEN, config, 0, 0);
+}
+
+bool kernel_pio_read(uint32_t handle, uint32_t *value)
+{
+    return arch_privileged() ? kernel_pio_read_impl(handle, value) : CALL(PIO_READ, handle, value, 0);
+}
+
+bool kernel_pio_close(uint32_t handle)
+{
+    return arch_privileged() ? kernel_pio_close_impl(handle) : CALL(PIO_CLOSE, handle, 0, 0);
+}
+
+uint32_t kernel_spi_init(unsigned bus, uint32_t baudrate)
+{
+    return arch_privileged() ? arch_spi_init(bus, baudrate) : CALL(SPI_INIT, bus, baudrate, 0);
+}
+
+bool kernel_spi_deinit(unsigned bus)
+{
+    return arch_privileged() ? arch_spi_deinit(bus) : CALL(SPI_DEINIT, bus, 0, 0);
+}
+
+uint32_t kernel_spi_set_baudrate(unsigned bus, uint32_t baudrate)
+{
+    return arch_privileged() ? arch_spi_set_baudrate(bus, baudrate) : CALL(SPI_SET_BAUDRATE, bus, baudrate, 0);
+}
+
+uint32_t kernel_spi_get_baudrate(unsigned bus)
+{
+    return arch_privileged() ? arch_spi_get_baudrate(bus) : CALL(SPI_GET_BAUDRATE, bus, 0, 0);
 }
 
 /**
@@ -3202,7 +3372,7 @@ void kernel_start(void)
         idle[core].ready_waiting = false;
     }
 
-    kernel_message_text("kernel", SEVERITY_NORMAL, "Startup complete");
+    kernel_message_text("kernel", SEVERITY_NORMAL, "Ready");
 
     started = true;
     arch_start();

@@ -28,7 +28,7 @@ static uint8_t shared[KERNEL_SHARED_SIZE] __attribute__((aligned(8)));
 
 static int calls;
 static int arguments;
-static char first_argument[80];
+static char first_argument[CONSOLE_LINE_SIZE + 1];
 static bool foreground;
 static int foreground_keys;
 static int last_foreground_key;
@@ -232,10 +232,32 @@ int main(void)
     assert(calls == 1);
 
     reset();
-    type("echo 1 2 3 4 5 6 7 8\n");
+    type("echo");
+    for (unsigned i = 0; i < CONSOLE_MAX_ARGS; i++)
+    {
+        type(" 1");
+    }
+
+    type("\n");
     assert(calls == 0 && strstr(output, "too many arguments"));
-    type("echo 1 2 3 4 5 6 7\n");
-    assert(calls == 1 && arguments == 8);
+    type("echo");
+    for (unsigned i = 1; i < CONSOLE_MAX_ARGS; i++)
+    {
+        type(" 1");
+    }
+
+    type("\n");
+    assert(calls == 1 && arguments == CONSOLE_MAX_ARGS);
+
+    reset();
+    type("echo ");
+    for (unsigned i = 5; i < CONSOLE_LINE_SIZE; i++)
+    {
+        type("x");
+    }
+
+    type("\n");
+    assert(calls == 1 && arguments == 2 && strlen(first_argument) == CONSOLE_LINE_SIZE - 5);
 
     reset();
     type("echo\r\n");

@@ -1,6 +1,41 @@
 # Changelog
 
-## 1.01 - current main
+## 1.02 (2026-12-24)
+
+### Peripheral access and drivers
+
+- Mapped SPI0/1, I2C0/1, ADC and PWM registers as device memory for
+  unprivileged apps. The timers remain privileged.
+- Added kernel SPI initialization, deinitialization, baud-rate setting and
+  baud-rate reading. SPI buses are initialized by apps rather than at boot;
+  repeated initialization changes baud without resetting an initialized bus.
+  Native SPI formatting and transfers remain syscall-free, and the SDK transfer
+  routines are placed in executable flash so processes can call them.
+- Added process-owned PIO allocation, flash-resident program loading, FIFO
+  reads and cleanup for the RP2350's 12 state machines.
+- Added `hx711` with a PIO program in the driver source. It waits for DOUT,
+  clocks and samples 24 bits, selects A/128, B/32 or A/64 gain, and publishes
+  signed readings. The command supports `--clock`, `--data`, `--key`
+  and `--gain`.
+- Added `max31865` for SPI RTD readings. It supports configurable bus, pins,
+  baud, filter, wiring, reference resistance and nominal resistance; triggers
+  one-shot conversions after bias settling; and publishes raw ADC and fault
+  status alongside temperature and resistance. Faults publish `NaN` for
+  temperature and resistance instead of treating them as valid readings.
+
+### Console and flash
+
+- Increased console command lines to 200 characters and expanded reserved
+  process state while preserving 2 KiB of public fixed shared RAM.
+- Expanded startup entries to store 200-character commands in the final flash
+  sector; the new image occupies 3,328 bytes. The former format is ignored.
+- Redirected the RP2350-E10 UF2 workaround block away from the final flash
+  sector to a separate 64 KiB block. The linker reserves the final 128 KiB
+  for startup and the workaround, so normal UF2 updates preserve startup data.
+- Added `kernel_clock_hz()` and cycle-based `wait_us()` helpers for short
+  delays without timer-register access or a clock-frequency syscall.
+
+## 1.01 (2026-12-23)
 
 ### Kernel and protection
 
@@ -73,7 +108,7 @@
 - Added documentation and formatting conventions for the core sources and
   rewrote the README around the current implementation.
 
-## 1.00 - branch `v0.1`
+## 1.00 (2026-12-21)
 
 The original snapshot is identified as `MTech MCU Kernel Version 1.00` in
 its boot output. The branch is named `v0.1`.

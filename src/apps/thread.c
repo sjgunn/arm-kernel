@@ -10,6 +10,7 @@
 #define MAX_WORKERS 50
 #define WORKER_BATCH 1024
 
+const struct process app_thread;
 struct thread_test;
 
 struct worker

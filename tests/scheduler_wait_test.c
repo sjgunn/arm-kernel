@@ -103,6 +103,51 @@ void arch_usbboot(void)
     abort();
 }
 
+uint32_t arch_pio_open(const struct kernel_pio_config *config)
+{
+    (void)config;
+    return 0;
+}
+
+bool arch_pio_read(uint32_t handle, uint32_t *value)
+{
+    (void)handle;
+    (void)value;
+    return false;
+}
+
+bool arch_pio_close(uint32_t handle)
+{
+    (void)handle;
+    return false;
+}
+
+uint32_t arch_spi_init(unsigned bus, uint32_t baudrate)
+{
+    (void)bus;
+    (void)baudrate;
+    return 0;
+}
+
+bool arch_spi_deinit(unsigned bus)
+{
+    (void)bus;
+    return false;
+}
+
+uint32_t arch_spi_set_baudrate(unsigned bus, uint32_t baudrate)
+{
+    (void)bus;
+    (void)baudrate;
+    return 0;
+}
+
+uint32_t arch_spi_get_baudrate(unsigned bus)
+{
+    (void)bus;
+    return 0;
+}
+
 int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
 {
     (void)period;

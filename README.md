@@ -6,8 +6,63 @@ unprivileged and have private stacks and heaps. The trusted console starts at
 boot and provides UART and optional USB serial access.
 
 RP2040 and RP2350 RISC-V are not supported. The `v0.1` branch is the earlier
-snapshot; `main` is the current implementation. See [CHANGELOG.md](CHANGELOG.md)
-for the differences between 1.00 and 1.01.
+snapshot; `main` is the current implementation (1.02). See
+[CHANGELOG.md](CHANGELOG.md) for the differences between 1.00, 1.01 and 1.02.
+
+## Why this project exists
+
+Linux is a good fit for many systems, but it usually brings a larger hardware
+and software footprint: external RAM and storage, a longer boot sequence, and
+more to configure and maintain. At the other extreme, MCU firmware can be
+small and quick to start but difficult to diagnose when several things are
+happening at once. This project explores the middle ground: a small kernel
+for the RP2350 that boots quickly, stays readable, and gives independent
+tasks a familiar way to run and report what they are doing.
+
+### What the kernel provides
+
+- **Fast startup and familiar apps.** Apps use a conventional C entry point,
+  `int main(int argc, char **argv)`, and can take parameters from the console.
+- **A console you can attach to.** Apps can print through a `printf`-style
+  helper. Output is shown when the process is foreground or attached; it is
+  suppressed in the background. This lets you inspect an app without keeping
+  it in the foreground all the time.
+- **Isolation between apps.** Privileged kernel execution, MPU protection and
+  private process memory help contain a faulty app rather than letting it
+  corrupt neighboring processes.
+- **Visible diagnostics.** Kernel and process messages capture errors and
+  warnings in `dmesg`. The current log is volatile; persistent logging is a
+  possible future addition.
+- **A shared view of data.** The key-based shared-value dictionary lets apps
+  publish values for others to read. `shared` shows a snapshot; `watch shared`
+  refreshes it continuously. It can hold scalar values, strings and byte
+  arrays such as CAN frames.
+- **A view of system pressure.** `top` shows CPU and RAM usage and the
+  process/thread tree, including wait time. It helps identify busy or starved
+  work and decide whether code needs tuning or a larger processor is needed.
+- **Dual-core scheduling without manual management.** The scheduler can move
+  ready threads between the two cores; apps do not need to manage that
+  migration themselves.
+- **Access to programmable I/O.** The RP2350's 12 PIO state machines provide
+  a flexible way to implement peripheral timing and protocols while keeping
+  that work off the CPU cores.
+- **Remote entry to BOOTSEL.** The `usbboot` command lets the device enter USB
+  bootloader mode without a custom bootloader. A future updater could validate
+  firmware before writing it and provide recovery if an update leaves the
+  device unbootable, such as a BOOTSEL/flash-pin recovery path at power-up.
+- **Multi-Threadded** The apps can be writted in a singular fashion. They don't
+   need to know what other apps are doing, their timing mechanics etc. The
+   simply just need know how to do their own job!
+
+### Where this can lead
+
+Sensor apps can be written like small, reusable components: a command line
+could select the SPI channel, chip select, frequency and shared key for the
+result. The same firmware could then serve many different circuit boards by using
+their own configuration file. A central key-based settings area could let a main
+application read sensor values and make decisions, or let a communications
+app relay them to another processor, such as an STM32 driving a graphical
+interface.
 
 ## Build and flash
 
@@ -57,12 +112,13 @@ as `PICO RP2350 Kernel Console`, retaining USB ID `2e8a:0009`.
 | `thread [-n N]` | Run nested workers for 20 seconds, up to available slots |
 | `counter [period_ms]` | Periodically publish a counter in shared memory |
 | `blink [--alarm] [period_ms]` | Toggle Pico 2 GPIO25; default 250 ms |
+| `hx711 --clock_pin <pin> --data_pin <pin> --key <key> [--gain <gain>]` | Read an HX711 via PIO; gain 128 (A), 32 (B), or 64 (A) |
 | `startup` | List persistent startup entries |
 | `dmesg` | Print the kernel message ring, oldest first |
 | `reboot` | Reboot the flashed firmware |
 | `usbboot` | Enter BOOTSEL USB drive mode |
 
-Enter submits a line. Left/Right and Home/End move the cursor; Backspace and
+Enter submits a line of up to 200 characters. Left/Right and Home/End move the cursor; Backspace and
 Delete edit at the cursor. Up/Down recalls the last 25 commands since boot and
 restores the current draft. Ctrl-A/E move to the start/end, Ctrl-U/K delete
 to the start/end, Ctrl-W deletes the previous word, Ctrl-L redraws the prompt,
@@ -109,6 +165,30 @@ the kernel does not reserve individual pins. The SIO FIFO and spinlocks remain
 privileged. `blink` uses GPIO25 on Pico 2; Pico 2 W uses a wireless-chip LED
 instead and is not supported by that app.
 
+The SPI0/1, I2C0/1, ADC and PWM register blocks are mapped as device memory.
+SPI formatting and transfers can use native SDK calls without an SVC. Reset
+and clock registers remain privileged, so apps use `kernel_spi_init(bus, baud)`,
+`kernel_spi_deinit(bus)`, `kernel_spi_set_baudrate(bus, baud)` and
+`kernel_spi_get_baudrate(bus)` instead of the SDK init, deinit and baud helpers.
+They return the actual baud rate, or zero when unavailable; `deinit` returns
+whether an initialized bus was released. Reinitializing a bus changes its baud
+without resetting its format. Buses are not initialized at boot.
+The SDK SPI transfer functions are placed in executable flash for processes.
+SPI buses are shared, so apps must coordinate if using the same bus. The
+MAX31865 driver uses software chip select; for example, on Pico 2 SPI0 use
+`max31865 --spi 0 --mosi 7 --miso 4 --sclk 6 --cs 9 --key Fuel [--baud 1000000]`.
+The driver performs one-shot conversions and publishes `NaN` for temperature
+and resistance when the sensor reports a fault; the raw code and fault status
+remain available for diagnostics.
+I2C, ADC and PWM initialization is not enabled by this mapping alone; their
+drivers must arrange any privileged setup separately. The timers remain
+privileged.
+
+`kernel_clock_hz()` exposes the configured system clock without a syscall.
+`wait_us()` uses it with the Pico SDK cycle-based busy-wait helper for short
+delays; it does not access timer registers. It may run longer if an interrupt
+preempts the core. Use `process_sleep()` when scheduler-based timing is enough.
+
 ## Shared values
 
 `shared.h` exposes a kernel-managed dictionary accessed through SVC. Values
@@ -138,9 +218,20 @@ startup delete 0
 
 Indices are zero-based and reused after deletion. New entries are enabled;
 up to 16 commands are stored. The final 4 KiB flash sector holds one
-configuration, so ordinary firmware updates preserve it. The former
-second-last sector is ignored. There is no backup: an interrupted flash
-write can lose the configuration. Writes use the SDK two-core flash lockout.
+configuration. On the default Pico 2 (4 MiB flash), its offset is `0x3ff000`
+and its mapped address is `0x103ff000`; the new image occupies 3,328 bytes at the
+start of that sector. The linker reserves the last 128 KiB for startup and
+the RP2350-E10 UF2 workaround, keeping them in separate 64 KiB flash blocks.
+The workaround block is marked ignore and targets `0x103eff00` on Pico 2,
+rather than the SDK default `0x10ffff00`, which can alias the final physical
+flash sector on smaller flash parts. This keeps it away from startup data
+even if a bootloader does not honor the ignore flag or erases a whole block.
+The normal UF2 data blocks write only the firmware image. A full-chip erase or
+a tool that explicitly overwrites the startup sector will erase the
+configuration. Configurations stored in the former second-last sector are not
+migrated automatically. There is no backup: an interrupted flash write can
+lose the configuration. Writes use the SDK two-core flash lockout.
+Commands can contain up to 200 characters.
 Enabled commands launch in index order; normal apps run in the background
 and shell commands run in the console. Launches and arguments are logged
 to `dmesg`.
@@ -153,6 +244,21 @@ cancels it. The callback only signals a waiter; it never executes application
 code in interrupt context. The scheduler still decides when the awakened
 thread runs. `blink --alarm 250` demonstrates this; plain `blink 250` uses
 the scheduler's tick-based `process_sleep()` instead.
+
+## HX711 driver
+
+The HX711 driver keeps its PIO program in `src/apps/drivers/hx711.c`.
+It waits for DOUT to go low, shifts 24 bits, and emits the gain-dependent
+extra pulses without CPU timing. The kernel claims and releases the state
+machine for the process; the app polls its FIFO and publishes signed
+`SHARED_TYPE_I32` readings. The default is channel A/gain 128; gain 32
+selects channel B and gain 64 selects channel A. For example:
+`hx711 --clock_pin 4 --data_pin 5 --key test` or
+`hx711 --data_pin 5 --key test --gain 64 --clock_pin 4`. The key may also be
+positional. The startup message shows the PIO block and state machine assigned
+to the process, plus the 1-based handle. The clock pin is held low
+when the driver exits. The converter's timing is independent of scheduler
+preemption; only publication is scheduled by the CPU.
 
 ## Source layout
 

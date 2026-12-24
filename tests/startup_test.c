@@ -6,7 +6,7 @@
 #include "../src/startup.c"
 
 #define main startup_main
-#include "../src/apps/startup.c"
+#include "../src/apps/system/startup.c"
 #undef main
 
 #define LEGACY_SECTOR 0
@@ -180,7 +180,7 @@ int main(void)
     startup_run();
     assert(launched == 1 && strcmp(launched_name, "counter") == 0 && strcmp(launched_arg, "100") == 0);
     assert(invoked == 1 && strcmp(invoked_name, "help") == 0 && strcmp(invoked_arg, "top") == 0);
-    assert(messages == 2 && strstr(message[0], "Started counter 100 (pid 42)") && strstr(message[1], "Started help top (console)"));
+    assert(messages == 1 && strstr(message[0], "Started help top (console)"));
     startup_run();
     assert(launched == 1 && invoked == 1);
 
@@ -235,6 +235,13 @@ int main(void)
     long_arg[sizeof long_arg - 1] = '\0';
     char *long_command[] = {"counter", long_arg};
     assert(startup_add(2, long_command, &index) == STARTUP_INVALID);
+    char exact_arg[STARTUP_COMMAND_SIZE - (sizeof "counter " - 1)];
+    memset(exact_arg, 'x', sizeof exact_arg);
+    exact_arg[sizeof exact_arg - 1] = '\0';
+    char *exact_command[] = {"counter", exact_arg};
+    assert(startup_delete(0) == STARTUP_OK);
+    assert(startup_add(2, exact_command, &index) == STARTUP_OK);
+    assert(startup_get(index, &entry) && strlen(entry.command) == CONSOLE_LINE_SIZE);
 
     reset();
     char *list[] = {"startup"};

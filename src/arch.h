@@ -31,6 +31,7 @@
 
 struct thread;
 struct cpu_info;
+struct kernel_pio_config;
 
 /**
  * @brief Kernel syscall data and state.
@@ -83,6 +84,13 @@ enum kernel_syscall
     KERNEL_SYSCALL_ALARM_CREATE, // System call for alarm create.
     KERNEL_SYSCALL_ALARM_WAIT, // System call for alarm wait.
     KERNEL_SYSCALL_ALARM_CANCEL, // System call for alarm cancel.
+    KERNEL_SYSCALL_PIO_OPEN, // Claim and start a process-owned PIO state machine.
+    KERNEL_SYSCALL_PIO_READ, // Read a process-owned PIO FIFO.
+    KERNEL_SYSCALL_PIO_CLOSE, // Release a process-owned PIO state machine.
+    KERNEL_SYSCALL_SPI_INIT, // Initialize an SPI bus at a requested baud rate.
+    KERNEL_SYSCALL_SPI_DEINIT, // Disable and reset an SPI bus.
+    KERNEL_SYSCALL_SPI_SET_BAUDRATE, // Set an initialized SPI bus baud rate.
+    KERNEL_SYSCALL_SPI_GET_BAUDRATE, // Read an initialized SPI bus baud rate.
 };
 
 /**
@@ -159,6 +167,58 @@ int32_t arch_alarm_schedule(uint32_t period_ms, uint32_t token);
  * @returns None.
  */
 void arch_alarm_cancel(int32_t id);
+
+/**
+ * @brief Claim and start a PIO state machine using the Pico SDK.
+ * @param config Flash-resident program and state-machine configuration.
+ * @returns One-based handle (PIO block * KERNEL_PIO_STATE_MACHINES + state machine + 1), or zero when unavailable.
+ */
+uint32_t arch_pio_open(const struct kernel_pio_config *config);
+
+/**
+ * @brief Read a PIO FIFO word without blocking.
+ * @param handle Hardware handle.
+ * @param value Destination for the FIFO word.
+ * @returns True when a word was read, false if empty or invalid.
+ */
+bool arch_pio_read(uint32_t handle, uint32_t *value);
+
+/**
+ * @brief Stop and release a PIO state machine and its program.
+ * @param handle Hardware handle.
+ * @returns True when released, false if invalid or already closed.
+ */
+bool arch_pio_close(uint32_t handle);
+
+/**
+ * @brief Initialize an SPI bus or change its baud without resetting an initialized bus.
+ * @param bus SPI bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid.
+ */
+uint32_t arch_spi_init(unsigned bus, uint32_t baudrate);
+
+/**
+ * @brief Disable and reset an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @returns True when deinitialized, false if invalid or not initialized.
+ */
+bool arch_spi_deinit(unsigned bus);
+
+/**
+ * @brief Set the baud rate of an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid or uninitialized.
+ */
+uint32_t arch_spi_set_baudrate(unsigned bus, uint32_t baudrate);
+
+/**
+ * @brief Get the baud rate of an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @returns Actual baud rate, or zero when invalid or uninitialized.
+ */
+uint32_t arch_spi_get_baudrate(unsigned bus);
 
 /**
  * @brief Issue SVC and return the value written by the kernel.

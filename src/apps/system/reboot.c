@@ -2,8 +2,7 @@
 #include "pico/bootrom.h"
 #include "pico/stdio.h"
 #include <stdlib.h>
-
-#include "../process.h"
+#include "../../process.h"
 
 static int main(int argc, char **argv)
 {

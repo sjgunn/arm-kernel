@@ -1,12 +1,14 @@
-#include "../process.h"
-
 #include <stdlib.h>
 #include <string.h>
+#include "../../process.h"
+
+const struct process app_watch;
 
 static int main(int argc, char **argv)
 {
     uint32_t period = 1000;
     int target = 1;
+
     if (argc > 1 && strcmp(argv[1], "-n") == 0)
     {
         if (argc < 4 || !process_parse_int(argv[2], &period) || period > INT32_MAX)

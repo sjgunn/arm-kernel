@@ -1,5 +1,7 @@
-#include "../process.h"
 #include <stdlib.h>
+#include "../../process.h"
+
+const struct process app_run;
 
 static int main(int argc, char **argv)
 {

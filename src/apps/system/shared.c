@@ -1,9 +1,8 @@
-#include "../process.h"
-#include "format.h"
-
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#include <stdlib.h>
+#include "../../process.h"
+#include "../../helper.h"
 
 #define TABLE_WIDTH 128
 #define INDEX_WIDTH 5
@@ -13,11 +12,8 @@
 #define COUNT_WIDTH 8
 #define TIME_WIDTH 10
 #define VALUE_WIDTH 45
-#define FRAME "\x1b[36m"
-#define RESET "\x1b[0m"
-#define DIM "\x1b[2m"
-#define GREEN "\x1b[32m"
-#define YELLOW "\x1b[33m"
+
+const struct process app_shared;
 
 static uint64_t little_endian(const uint8_t *value, size_t length)
 {

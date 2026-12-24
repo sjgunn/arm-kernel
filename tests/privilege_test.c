@@ -85,14 +85,85 @@ void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap,
 
 bool arch_flash_contains(uintptr_t address, size_t size)
 {
-    (void)address;
     (void)size;
-    return true;
+    return address != 0x1234;
 }
 
 void arch_usbboot(void)
 {
     abort();
+}
+
+static bool pio_active, pio_available;
+static uint32_t pio_value;
+static unsigned pio_closes;
+
+uint32_t arch_pio_open(const struct kernel_pio_config *config)
+{
+    assert(config && config->length && config->instructions);
+    pio_active = true;
+    return 1;
+}
+
+bool arch_pio_read(uint32_t handle, uint32_t *value)
+{
+    assert(handle == 1 && value);
+    if (!pio_available)
+    {
+        return false;
+    }
+
+    *value = pio_value;
+    pio_available = false;
+    return true;
+}
+
+bool arch_pio_close(uint32_t handle)
+{
+    assert(handle == 1);
+    pio_active = false;
+    pio_closes++;
+    return true;
+}
+
+static uint32_t spi_baud[2];
+
+uint32_t arch_spi_init(unsigned bus, uint32_t baudrate)
+{
+    if (bus > 1 || !baudrate)
+    {
+        return 0;
+    }
+
+    spi_baud[bus] = baudrate;
+    return baudrate;
+}
+
+bool arch_spi_deinit(unsigned bus)
+{
+    if (bus > 1 || !spi_baud[bus])
+    {
+        return false;
+    }
+
+    spi_baud[bus] = 0;
+    return true;
+}
+
+uint32_t arch_spi_set_baudrate(unsigned bus, uint32_t baudrate)
+{
+    if (bus > 1 || !spi_baud[bus] || !baudrate)
+    {
+        return 0;
+    }
+
+    spi_baud[bus] = baudrate;
+    return baudrate;
+}
+
+uint32_t arch_spi_get_baudrate(unsigned bus)
+{
+    return bus < 2 ? spi_baud[bus] : 0;
 }
 
 int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
@@ -268,6 +339,41 @@ int main(void)
     assert(info[3].id == grandchild && info[3].process_id == parent && info[3].parent_id == worker_id);
     assert(process_cancel(worker_id));
 
+    static const uint16_t instructions[] = {0x0000};
+    struct kernel_pio_config *pio_config = kernel_malloc(sizeof *pio_config);
+    assert(pio_config);
+    *pio_config = (struct kernel_pio_config){.instructions = instructions, .length = 1, .origin = -1,
+                                             .set_pin = 4, .in_pin = 5, .push_threshold = 24, .clock_div = 350};
+    assert(!kernel_syscall(KERNEL_SYSCALL_PIO_OPEN, (uintptr_t)&pio_value, 0, 0));
+    pio_config->instructions = (const uint16_t *)(uintptr_t)0x1234;
+    assert(!kernel_syscall(KERNEL_SYSCALL_PIO_OPEN, (uintptr_t)pio_config, 0, 0));
+    pio_config->instructions = instructions;
+    pio_config->set_pin = pio_config->in_pin;
+    assert(!kernel_syscall(KERNEL_SYSCALL_PIO_OPEN, (uintptr_t)pio_config, 0, 0));
+    pio_config->set_pin = 4;
+    uint32_t pio = kernel_pio_open(pio_config);
+    assert(pio == 1 && pio_active);
+    uint32_t pio_sample = 0;
+    assert(!kernel_pio_read(pio, &pio_sample));
+    assert(!kernel_syscall(KERNEL_SYSCALL_PIO_READ, pio, (uintptr_t)&pio_value, 0));
+    pio_available = true;
+    pio_value = 0x123456;
+    assert(kernel_pio_read(pio, &pio_sample) && pio_sample == 0x123456);
+    assert(kernel_pio_close(pio) && !pio_active && pio_closes == 1);
+    assert(!kernel_pio_read(pio, &pio_sample));
+    pio = kernel_pio_open(pio_config);
+    assert(pio == 1);
+    kernel_free(pio_config);
+
+    assert(!kernel_spi_get_baudrate(0) && !kernel_spi_set_baudrate(0, 1000000));
+    assert(!kernel_spi_init(2, 1000000) && !kernel_spi_init(0, 0));
+    assert(kernel_spi_init(0, 1000000) == 1000000);
+    assert(kernel_spi_get_baudrate(0) == 1000000);
+    assert(kernel_spi_set_baudrate(0, 2000000) == 2000000);
+    assert(kernel_spi_get_baudrate(0) == 2000000);
+    assert(kernel_spi_deinit(0) && !kernel_spi_deinit(0));
+    assert(!kernel_spi_get_baudrate(0) && !kernel_spi_set_baudrate(0, 1000000));
+
     uint32_t alarm = kernel_alarm_create(250);
     assert(alarm && alarm == alarm_token && alarm_period == 250);
     assert(!kernel_alarm_create(0) && !kernel_alarm_create(60001));
@@ -287,6 +393,7 @@ int main(void)
     assert(kernel_syscall(KERNEL_SYSCALL_EXIT, 0, 0, 0) == 0);
     assert(threads[0].state == PROCESS_UNUSED && switches == before + 1);
     assert(!find_alarm(alarm) && alarm_cancelled == 2);
+    assert(!pio_active && pio_closes == 2);
     threads[0].state = PROCESS_READY;
 
     privileged = true;

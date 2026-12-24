@@ -1,6 +1,8 @@
-#include "../process.h"
 #include <stdlib.h>
 #include <string.h>
+#include "../../process.h"
+
+const struct process app_kill;
 
 static int main(int argc, char **argv)
 {

@@ -197,6 +197,14 @@ bool process_visible(uint32_t *generation);
 /**
  * @brief Format and print process output only when it is visible.
  * @param format printf-style format string.
+ * @param args Values for the format string.
+ * @returns None.
+ */
+void process_printv(const char *format, va_list args);
+
+/**
+ * @brief Format and print process output only when it is visible.
+ * @param format printf-style format string.
  * @param ... Values for the format string.
  * @returns None.
  */
@@ -248,21 +256,5 @@ uint32_t process_id(void);
  * @returns True on success or when the condition holds; false otherwise.
  */
 bool process_is_idle(uint32_t id);
-
-extern const struct process app_help;    // App help.
-extern const struct process app_run;     // App run.
-extern const struct process app_attach;  // App attach.
-extern const struct process app_kill;    // App kill.
-extern const struct process app_counter; // App counter.
-extern const struct process app_top;     // App top.
-extern const struct process app_blink;   // App blink.
-extern const struct process app_reboot;  // App reboot.
-extern const struct process app_usbboot; // App usbboot.
-extern const struct process app_thread;  // App thread.
-extern const struct process app_dmesg;   // App dmesg.
-extern const struct process app_test;    // App test.
-extern const struct process app_shared;  // App shared.
-extern const struct process app_startup; // App startup.
-extern const struct process app_watch;   // App watch.
 
 #endif

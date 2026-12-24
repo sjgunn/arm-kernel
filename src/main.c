@@ -8,9 +8,26 @@
 #define BOOT_APP_LINE_WIDTH 128                                                             // Boot app line width.
 #define BOOT_APP_TEXT_WIDTH (BOOT_APP_LINE_WIDTH - (sizeof("[4294967.295] console: ") - 1)) // Boot app text width.
 
+extern const struct process app_attach;   // App attach.
+extern const struct process app_dmesg;    // App dmesg.
+extern const struct process app_help;     // App help.
+extern const struct process app_kill;     // App kill.
+extern const struct process app_reboot;   // App reboot.
+extern const struct process app_run;      // App run.
+extern const struct process app_shared;   // App shared.
+extern const struct process app_startup;  // App startup.
+extern const struct process app_top;      // App top.
+extern const struct process app_usbboot;  // App usbboot.
+extern const struct process app_watch;    // App watch.
+extern const struct process app_test;     // App test.
+extern const struct process app_thread;   // App thread.
+extern const struct process app_counter;  // App counter.
+extern const struct process app_blink;    // App blink.
+extern const struct process app_hx711;    // App hx711.
+extern const struct process app_max31865; // App max31865.
+
 static const struct process *const processes[] = {
     &app_attach,
-    &app_counter,
     &app_dmesg,
     &app_help,
     &app_kill,
@@ -18,12 +35,15 @@ static const struct process *const processes[] = {
     &app_run,
     &app_shared,
     &app_startup,
-    &app_test,
-    &app_thread,
     &app_top,
     &app_usbboot,
     &app_watch,
+    &app_test,
+    &app_thread,
+    &app_counter,
     &app_blink,
+    &app_hx711,
+    &app_max31865,
 }; // Processes to register.
 
 /**
@@ -130,7 +150,7 @@ static void boot_messages(const struct cpu_info *cpu, const struct heap_info *he
         "disabled";
 #endif
 
-    kernel_message("kernel", SEVERITY_NORMAL, "PICO MCU Kernel Version 1.01");
+    kernel_message("kernel", SEVERITY_NORMAL, "PICO MCU Kernel Version 1.02");
     kernel_message("kernel", SEVERITY_NORMAL, "Credit: Scott Gunn, https://github.com/sjgunn/arm-kernel");
     kernel_message("cpu", SEVERITY_NORMAL, "%s %ux %s @ %lu MHz", cpu->chip, cpu->cores, cpu->core, (unsigned long)(cpu->clock_hz / 1000000));
     kernel_message("cpu", SEVERITY_NORMAL, "Serial %s", cpu->serial);

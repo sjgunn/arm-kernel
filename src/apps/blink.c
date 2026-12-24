@@ -5,6 +5,8 @@
 
 #define BLINK_PIN 25
 
+const struct process app_blink;
+
 static void stop(uint32_t alarm)
 {
     if (alarm)

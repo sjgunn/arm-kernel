@@ -2,6 +2,8 @@
 #include <string.h>
 #include <stdlib.h>
 
+const struct process app_test;
+
 static __attribute__((noinline)) int overflow(unsigned depth)
 {
     volatile uint32_t frame[32];

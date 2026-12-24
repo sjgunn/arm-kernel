@@ -15,18 +15,20 @@
 [x] Process to have threads and top to show a tree-view
 [x] Extend console, up down, left right navigation, history...
 [x] Commenting
-[ ] Purpose readme
+[x] Purpose readme
 [x] Startup configuration, apps to run on startup
 [x] Rebuild and understand blink
-[ ] Load a process from external storage
 [x] USB Identifier
 [ ] IRQ priority processing
-
+[ ] Start-up apps to automatically restart on fault
 [ ] Real-time processing, no context switches for the current process
 [ ] Hub75 LED matrix control
 [ ] MCP2517 CAN controller
-[ ] Max31865 PT100/PT1000 RTD sensor
-[ ] HX711 load cell amplifier
+[x] Max31865 PT100/PT1000 RTD sensor
+[x] HX711 load cell amplifier
 [ ] I2C battery management system
 [ ] SPI Analog-to-digital converter
 [ ] Interprocessor communication
+[ ] Read and write to an SD Card
+[ ] Load a process from external storage
+[x] Move startup flash storage elsewhere, its being overwritten on .uf2 flashing

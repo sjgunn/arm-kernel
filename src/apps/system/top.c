@@ -1,10 +1,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../../kernel.h"
+#include "../../process.h"
+#include "../../helper.h"
 
-#include "../process.h"
-#include "../kernel.h"
-#include "format.h"
+const struct process app_top;
 
 struct task_table
 {
@@ -34,19 +35,6 @@ struct task_table
 #define SUMMARY_PADDING (TABLE_WIDTH - 16)
 #define TREE_MAX_DEPTH 8
 #define TREE_TAIL_DEPTH 3
-// CP437 178 and 176, encoded as UTF-8 for the serial terminal.
-#define BAR_FULL "\xe2\x96\x93"
-#define BAR_EMPTY "\xe2\x96\x91"
-#define RESET "\x1b[0m"
-#define FRAME "\x1b[36m"
-#define TITLE "\x1b[1;36m"
-#define LABEL "\x1b[1m"
-#define DIM "\x1b[2m"
-#define GREEN "\x1b[32m"
-#define BLUE "\x1b[94m"
-#define YELLOW "\x1b[33m"
-#define RED "\x1b[31m"
-#define MAGENTA "\x1b[35m"
 
 static const char *load_color(uint32_t percent, const char *normal)
 {

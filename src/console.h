@@ -4,12 +4,25 @@
 #ifndef CONSOLE_H
 #define CONSOLE_H // Include guard.
 
-#define CONSOLE_LINE_SIZE 80    // the most characters in one command line
-#define CONSOLE_MAX_ARGS 8      // the most words in one, the process's name included
+#define CONSOLE_LINE_SIZE 200   // the most characters in one command line
+#define CONSOLE_MAX_ARGS 32     // the most words in one, the process's name included
 #define CONSOLE_HISTORY_SIZE 25 // Number of recent commands retained in RAM.
 
 #include <stdbool.h>
 #include <stdint.h>
+
+#define RESET "\x1b[0m"
+#define BRIGHT "\x1b[1m"
+#define DIM "\x1b[2m"
+#define BLACK "\x1b[30m"
+#define RED "\x1b[31m"
+#define GREEN "\x1b[32m"
+#define YELLOW "\x1b[33m"
+#define BLUE "\x1b[34m"
+#define MAGENTA "\x1b[35m"
+#define CYAN "\x1b[36m"
+#define WHITE "\x1b[37m"
+#define FRAME "\x1b[36m"
 
 /**
  * @brief Run the trusted console service and dispatch input to the current foreground process.

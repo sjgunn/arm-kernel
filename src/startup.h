@@ -9,7 +9,7 @@
 
 #define STARTUP_MAX_ENTRIES 16                       // Startup configuration result: max entries.
 #define STARTUP_COMMAND_SIZE (CONSOLE_LINE_SIZE + 1) // Startup configuration result: command size.
-#define STARTUP_IMAGE_BYTES 1536                     // Startup configuration result: image bytes.
+#define STARTUP_IMAGE_BYTES (((12 + STARTUP_MAX_ENTRIES * (STARTUP_COMMAND_SIZE + 2) + 255) / 256) * 256) // Startup image rounded to whole flash pages.
 
 /**
  * @brief Stable-indexed startup command and enabled flag.

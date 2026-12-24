@@ -5,7 +5,10 @@
 
 #include "hardware/clocks.h"
 #include "hardware/exception.h"
+#include "hardware/gpio.h"
 #include "hardware/irq.h"
+#include "hardware/pio.h"
+#include "hardware/spi.h"
 #include "hardware/regs/addressmap.h"
 #include "hardware/regs/m33.h"
 #include "hardware/regs/sio.h"
@@ -38,8 +41,10 @@
 #define MPU_IO_REGION 4 // MPU region for GPIO IO bank and aliases.
 #define MPU_PADS_REGION 5 // MPU region for GPIO pads and aliases.
 #define MPU_SIO_GPIO_REGION 6 // MPU region for SIO GPIO registers.
+#define MPU_PERIPHERAL_REGION 7 // MPU region for SPI, I2C, ADC and PWM register blocks.
 #define MPU_GPIO_BANK_SIZE 0x4000 // GPIO bank size including atomic aliases.
 #define MPU_SIO_GPIO_SIZE 0x40 // GPIO-only SIO span; FIFO and spinlocks are excluded.
+#define MPU_PERIPHERAL_SIZE (TIMER0_BASE - SPI0_BASE) // Ends before the privileged timers.
 #define MPU_REG(offset) (*(volatile uint32_t *)(PPB_BASE + (offset))) // Access an MPU register in the private peripheral bus.
 #define MPU_RW (1u << M33_MPU_RBAR_AP_LSB) // Read/write MPU access encoding.
 #define MPU_RO (3u << M33_MPU_RBAR_AP_LSB) // Read-only MPU access encoding.
@@ -72,10 +77,29 @@ struct frame
     uint32_t xpsr; // Automatically stacked program status register.
 };
 
+/**
+ * @brief Kernel tracking for one SDK-claimed PIO state machine.
+ */
+struct pio_resource
+{
+    PIO pio; // SDK PIO block.
+    unsigned sm; // State-machine index within the block.
+    int offset; // Loaded program offset.
+    pio_program_t program; // Program descriptor retained until removal.
+    unsigned set_pin; // GPIO to release when closing.
+    bool active; // Whether this state machine is currently owned.
+};
+
+static struct pio_resource pio_resources[KERNEL_MAX_PIO]; // SDK state machines in hardware handle order.
+static bool spi_initialized[2]; // Whether each SPI bus was initialized by the kernel.
+
 _Static_assert(SIO_GPIO_HI_OE_SET_OFFSET + 4 <= MPU_SIO_GPIO_SIZE, "GPIO output-enable registers must be mapped");
 _Static_assert(SIO_FIFO_ST_OFFSET >= MPU_SIO_GPIO_SIZE, "SIO FIFO must remain privileged");
 _Static_assert(SIO_SPINLOCK_ST_OFFSET >= MPU_SIO_GPIO_SIZE, "SIO spinlocks must remain privileged");
 _Static_assert(REG_ALIAS_CLR_BITS + 0x100 <= MPU_GPIO_BANK_SIZE, "GPIO atomic aliases must be mapped");
+_Static_assert(SPI0_BASE < SPI1_BASE && SPI1_BASE < I2C0_BASE && I2C0_BASE < I2C1_BASE &&
+               I2C1_BASE < ADC_BASE && ADC_BASE < PWM_BASE && PWM_BASE + 0x8000 == TIMER0_BASE,
+               "peripheral MPU region must include SPI, I2C, ADC and PWM but exclude timers");
 
 /**
  * @brief Alarm callback.
@@ -89,6 +113,7 @@ static uint32_t fault_pc(const uint32_t *frame);
 static uint32_t fault_address(uint32_t cfsr);
 static void start_tick(void);
 static void fpu_init(void);
+static bool spi_baudrate_valid(uint32_t baudrate);
 
 /**
  * @brief Alarm callback.
@@ -100,6 +125,259 @@ static int64_t alarm_callback(alarm_id_t id, void *arg)
 {
     (void)id;
     return kernel_alarm_fired((uint32_t)(uintptr_t)arg);
+}
+
+/**
+ * @brief Validate a baud rate before calling the SDK's asserting SPI divider logic.
+ * @param baudrate Requested frequency in Hz.
+ * @returns True when the SDK can represent the requested baud rate.
+ */
+static bool spi_baudrate_valid(uint32_t baudrate)
+{
+    uint32_t clock = clock_get_hz(clk_peri);
+    return baudrate && baudrate <= clock / 2 && baudrate >= (clock + 254u * 256u - 1) / (254u * 256u);
+}
+
+/**
+ * @brief Map an RP2350 PIO index to its SDK block.
+ * @param index PIO block index.
+ * @returns Corresponding SDK PIO block.
+ */
+static PIO pio_instance(unsigned index)
+{
+    return index == 0 ? pio0 : index == 1 ? pio1 : pio2;
+}
+
+/**
+ * @brief Claim and start a PIO state machine using the Pico SDK.
+ * @param config Flash-resident program and state-machine configuration.
+ * @returns Nonzero hardware handle, or zero when unavailable.
+ */
+uint32_t arch_pio_open(const struct kernel_pio_config *config)
+{
+    if (!config || !config->instructions || !config->length || config->length > 32 ||
+        config->origin < -1 || config->origin >= 32 || config->set_pin >= NUM_BANK0_GPIOS ||
+        config->in_pin >= NUM_BANK0_GPIOS || config->set_pin == config->in_pin ||
+        !config->push_threshold || config->push_threshold > 32 || config->initial_x > 31 || !config->clock_div)
+    {
+        return 0;
+    }
+
+    for (unsigned index = 0; index < NUM_PIOS; index++)
+    {
+        PIO pio = pio_instance(index);
+#if PICO_PIO_USE_GPIO_BASE
+        unsigned base = pio_get_gpio_base(pio);
+        if (config->set_pin < 16 || config->in_pin < 16)
+        {
+            if (base || config->set_pin >= 32 || config->in_pin >= 32)
+            {
+                continue;
+            }
+        }
+
+        else if (config->set_pin >= 32 || config->in_pin >= 32)
+        {
+            if (!base)
+            {
+                if (pio_sm_is_claimed(pio, 0) || pio_sm_is_claimed(pio, 1) ||
+                    pio_sm_is_claimed(pio, 2) || pio_sm_is_claimed(pio, 3))
+                {
+                    continue;
+                }
+
+                if (pio_set_gpio_base(pio, 16) != PICO_OK)
+                {
+                    continue;
+                }
+            }
+        }
+#endif
+        int sm = pio_claim_unused_sm(pio, false);
+        if (sm < 0)
+        {
+            continue;
+        }
+
+        struct pio_resource *resource = &pio_resources[index * KERNEL_PIO_STATE_MACHINES + sm];
+        resource->program = (pio_program_t){
+            .instructions = config->instructions,
+            .length = config->length,
+            .origin = config->origin,
+            .pio_version = 0,
+        };
+        int offset = pio_add_program(pio, &resource->program);
+        if (offset < 0)
+        {
+            pio_sm_unclaim(pio, sm);
+            continue;
+        }
+
+        pio_sm_config sm_config = pio_get_default_sm_config();
+        sm_config_set_set_pins(&sm_config, config->set_pin, 1);
+        sm_config_set_in_pins(&sm_config, config->in_pin);
+        sm_config_set_in_shift(&sm_config, config->shift_right, config->autopush, config->push_threshold);
+        sm_config_set_fifo_join(&sm_config, PIO_FIFO_JOIN_RX);
+        sm_config_set_clkdiv_int_frac(&sm_config, config->clock_div, 0);
+        if (pio_sm_init(pio, sm, offset, &sm_config) != PICO_OK)
+        {
+            pio_remove_program(pio, &resource->program, offset);
+            pio_sm_unclaim(pio, sm);
+            continue;
+        }
+
+        if (pio_sm_set_consecutive_pindirs(pio, sm, config->set_pin, 1, true) != PICO_OK)
+        {
+            pio_remove_program(pio, &resource->program, offset);
+            pio_sm_unclaim(pio, sm);
+            continue;
+        }
+
+        pio_sm_set_pins_with_mask64(pio, sm, 0, 1ull << config->set_pin);
+        pio_gpio_init(pio, config->set_pin);
+        pio_sm_exec_wait_blocking(pio, sm, pio_encode_set(pio_x, config->initial_x));
+        resource->pio = pio;
+        resource->sm = sm;
+        resource->offset = offset;
+        resource->set_pin = config->set_pin;
+        resource->active = true;
+        pio_sm_set_enabled(pio, sm, true);
+        return index * KERNEL_PIO_STATE_MACHINES + sm + 1;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief Read a PIO FIFO word without blocking.
+ * @param handle Hardware handle.
+ * @param value Destination for the FIFO word.
+ * @returns True when a word was read, false if empty or invalid.
+ */
+bool arch_pio_read(uint32_t handle, uint32_t *value)
+{
+    if (!handle || handle > KERNEL_MAX_PIO || !value)
+    {
+        return false;
+    }
+
+    struct pio_resource *resource = &pio_resources[handle - 1];
+    if (!resource->active || pio_sm_is_rx_fifo_empty(resource->pio, resource->sm))
+    {
+        return false;
+    }
+
+    *value = pio_sm_get(resource->pio, resource->sm);
+    return true;
+}
+
+/**
+ * @brief Stop and release a PIO state machine and its program.
+ * @param handle Hardware handle.
+ * @returns True when released, false if invalid or already closed.
+ */
+bool arch_pio_close(uint32_t handle)
+{
+    if (!handle || handle > KERNEL_MAX_PIO)
+    {
+        return false;
+    }
+
+    struct pio_resource *resource = &pio_resources[handle - 1];
+    if (!resource->active)
+    {
+        return false;
+    }
+
+    pio_sm_set_enabled(resource->pio, resource->sm, false);
+    pio_sm_set_pins_with_mask64(resource->pio, resource->sm, 0, 1ull << resource->set_pin);
+    gpio_init(resource->set_pin);
+    pio_remove_program(resource->pio, &resource->program, resource->offset);
+    pio_sm_unclaim(resource->pio, resource->sm);
+    resource->active = false;
+    return true;
+}
+
+/**
+ * @brief Initialize an SPI bus or change its baud without resetting an initialized bus.
+ * @param bus SPI bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid.
+ */
+uint32_t arch_spi_init(unsigned bus, uint32_t baudrate)
+{
+    if (bus > 1 || !spi_baudrate_valid(baudrate))
+    {
+        return 0;
+    }
+
+    uint32_t lock = arch_lock();
+    spi_inst_t *spi = bus == 0 ? spi0 : spi1;
+    uint32_t actual = spi_initialized[bus] ? spi_set_baudrate(spi, baudrate) : spi_init(spi, baudrate);
+    spi_initialized[bus] = true;
+    arch_unlock(lock);
+    return actual;
+}
+
+/**
+ * @brief Disable and reset an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @returns True when deinitialized, false if invalid or not initialized.
+ */
+bool arch_spi_deinit(unsigned bus)
+{
+    if (bus > 1)
+    {
+        return false;
+    }
+
+    uint32_t lock = arch_lock();
+    bool initialized = spi_initialized[bus];
+    if (initialized)
+    {
+        spi_deinit(bus == 0 ? spi0 : spi1);
+        spi_initialized[bus] = false;
+    }
+
+    arch_unlock(lock);
+    return initialized;
+}
+
+/**
+ * @brief Set the baud rate of an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid or uninitialized.
+ */
+uint32_t arch_spi_set_baudrate(unsigned bus, uint32_t baudrate)
+{
+    if (bus > 1 || !spi_baudrate_valid(baudrate))
+    {
+        return 0;
+    }
+
+    uint32_t lock = arch_lock();
+    uint32_t actual = spi_initialized[bus] ? spi_set_baudrate(bus == 0 ? spi0 : spi1, baudrate) : 0;
+    arch_unlock(lock);
+    return actual;
+}
+
+/**
+ * @brief Get the baud rate of an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @returns Actual baud rate, or zero when invalid or uninitialized.
+ */
+uint32_t arch_spi_get_baudrate(unsigned bus)
+{
+    if (bus > 1)
+    {
+        return 0;
+    }
+
+    uint32_t lock = arch_lock();
+    uint32_t actual = spi_initialized[bus] ? spi_get_baudrate(bus == 0 ? spi0 : spi1) : 0;
+    arch_unlock(lock);
+    return actual;
 }
 
 /**
@@ -145,6 +423,7 @@ static void mpu_init(void)
     mpu_region(MPU_PADS_REGION, PADS_BANK0_BASE, MPU_GPIO_BANK_SIZE, true, true);
     // GPIO input/output registers; the FIFO and spinlocks remain privileged.
     mpu_region(MPU_SIO_GPIO_REGION, SIO_BASE, MPU_SIO_GPIO_SIZE, true, true);
+    mpu_region(MPU_PERIPHERAL_REGION, SPI0_BASE, MPU_PERIPHERAL_SIZE, true, true);
     MPU_REG(M33_MPU_CTRL_OFFSET) = M33_MPU_CTRL_PRIVDEFENA_BITS | M33_MPU_CTRL_ENABLE_BITS;
     __asm volatile("dsb\n isb" : : : "memory");
 }

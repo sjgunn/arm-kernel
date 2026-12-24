@@ -9,6 +9,10 @@
 #include <stdint.h>
 #include "shared.h"
 
+#ifdef PICO_ON_DEVICE
+#include "hardware/platform_defs.h"
+#endif
+
 #define KERNEL_CORES 2          // RP2350 has two processor cores
 #define KERNEL_MAX_PROCESSES 32 // Scheduler slots shared by processes and nested threads.
 #define KERNEL_STACK_SIZE 2048  // bytes of stack a process's initial thread gets unless it asks for a different size; a multiple of 8
@@ -17,16 +21,48 @@
 #define KERNEL_ARENA_SIZE 8192 // RAM allocated per process; must be a multiple of 32
 #endif
 #define KERNEL_ARENA_GUARD 32                                         // Guard bytes below an aligned process stack.
-#define KERNEL_SHARED_SIZE 12288                                      // Fixed shared RAM size including reserved registry space.
-#define KERNEL_SHARED_RESERVED_SIZE 8192                              // console/process state; public shared RAM starts after this
+#define KERNEL_SHARED_SIZE 16384                                      // Fixed shared RAM size including reserved registry space.
+#define KERNEL_SHARED_RESERVED_SIZE 14336                             // console/process state; public shared RAM starts after this
 #define KERNEL_MAX_HEAP_BLOCKS 256                                    // Maximum private heap block descriptors.
 #define KERNEL_PROCESS_NAME_SIZE 32                                   // Maximum copied process name size.
 #define KERNEL_SERIAL_SIZE 33                                         // Serial string capacity including terminator.
 #define KERNEL_MAX_PROCESS_INFO (KERNEL_MAX_PROCESSES + KERNEL_CORES) // Maximum snapshot entries including idle threads.
 #define KERNEL_MESSAGE_CATEGORY_SIZE 16                               // Maximum copied message category bytes.
 #define KERNEL_MESSAGE_TEXT_SIZE 128                                  // Maximum copied message text bytes.
+#define KERNEL_PIO_STATE_MACHINES 4                                   // State machines per RP2350 PIO block.
+#define KERNEL_MAX_PIO (3 * KERNEL_PIO_STATE_MACHINES)                // Three RP2350 PIO blocks.
 
 typedef void (*process_entry_t)(void *arg);
+
+/**
+ * @brief Flash-resident PIO program and state-machine configuration.
+ */
+struct kernel_pio_config
+{
+    const uint16_t *instructions; // Pointer to immutable, flash-resident PIO instructions.
+    uint8_t length;               // Number of instructions.
+    int8_t origin;                // Instruction origin, or -1 for automatic placement.
+    uint8_t set_pin;              // GPIO used by SET PINS.
+    uint8_t in_pin;               // GPIO used by IN PINS and WAIT PIN.
+    uint8_t push_threshold;       // Number of bits before FIFO push.
+    uint8_t initial_x;            // Initial X register value (0-31).
+    bool shift_right;             // Shift input data to the right when true.
+    bool autopush;                // Automatically push when the input shift threshold is reached.
+    uint16_t clock_div;           // Integer system-clock divider.
+};
+
+/**
+ * @brief Return the configured system clock without a syscall.
+ * @returns Clock frequency in Hz, or zero when SDK clock configuration is unavailable.
+ */
+static inline uint32_t kernel_clock_hz(void)
+{
+#ifdef SYS_CLK_HZ
+    return SYS_CLK_HZ;
+#else
+    return 0;
+#endif
+}
 
 /**
  * @brief Scheduler states for process and nested-thread execution contexts.
@@ -526,6 +562,58 @@ bool kernel_alarm_wait(uint32_t id);
  * @returns True on success or when the condition holds; false otherwise.
  */
 bool kernel_alarm_cancel(uint32_t id);
+
+/**
+ * @brief Claim a PIO state machine and start a flash-resident program.
+ * @param config State-machine configuration owned by the caller.
+ * @returns One-based handle (PIO block * KERNEL_PIO_STATE_MACHINES + state machine + 1), or zero when unavailable.
+ */
+uint32_t kernel_pio_open(const struct kernel_pio_config *config);
+
+/**
+ * @brief Read one FIFO word without blocking.
+ * @param handle Process-owned PIO handle.
+ * @param value Destination for the FIFO word.
+ * @returns True when a word was read, false if empty or invalid.
+ */
+bool kernel_pio_read(uint32_t handle, uint32_t *value);
+
+/**
+ * @brief Stop and release a process-owned PIO state machine.
+ * @param handle Process-owned PIO handle.
+ * @returns True when released, false if invalid or already closed.
+ */
+bool kernel_pio_close(uint32_t handle);
+
+/**
+ * @brief Initialize an SPI bus, or change its baud without resetting an initialized bus.
+ * @param bus SPI bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid.
+ */
+uint32_t kernel_spi_init(unsigned bus, uint32_t baudrate);
+
+/**
+ * @brief Disable and reset an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @returns True when deinitialized, false if invalid or not initialized.
+ */
+bool kernel_spi_deinit(unsigned bus);
+
+/**
+ * @brief Set the baud rate of an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid or uninitialized.
+ */
+uint32_t kernel_spi_set_baudrate(unsigned bus, uint32_t baudrate);
+
+/**
+ * @brief Get the baud rate of an initialized SPI bus.
+ * @param bus SPI bus index (0 or 1).
+ * @returns Actual baud rate, or zero when invalid or uninitialized.
+ */
+uint32_t kernel_spi_get_baudrate(unsigned bus);
 
 /**
  * @brief Perform cpu info for the kernel.

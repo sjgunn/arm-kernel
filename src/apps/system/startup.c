@@ -1,14 +1,10 @@
-#include "../process.h"
-#include "../startup.h"
-
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include "../../process.h"
+#include "../../startup.h"
 
-#define FRAME "\x1b[36m"
-#define RESET "\x1b[0m"
-#define GREEN "\x1b[32m"
-#define RED "\x1b[31m"
+const struct process app_startup;
 
 static int status(enum startup_status status)
 {
@@ -106,7 +102,7 @@ static int main(int argc, char **argv)
             if (result == STARTUP_OK)
             {
                 process_printf("startup: index %lu %s\n", (unsigned long)index, strcmp(argv[1], "delete") == 0 ? "deleted" : strcmp(argv[1], "enable") == 0 ? "enabled"
-                                                                                                                                                              : "disabled");
+                                                                                                                                                            : "disabled");
             }
 
             return status(result);

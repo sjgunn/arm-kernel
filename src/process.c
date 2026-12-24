@@ -466,12 +466,7 @@ bool process_describe(const char *name)
 
     if (process->shell)
     {
-        console_write("Runs directly in the console.\n");
-    }
-
-    else
-    {
-        console_write("Foreground: Ctrl-C stops it.\n");
+        console_write(BRIGHT BLUE "Runs directly in the console.\n" RESET);
     }
 
     return true;
@@ -667,6 +662,8 @@ void process_message(enum severity severity, const char *format, ...)
     va_list args;
     va_start(args, format);
     kernel_messagev(name, severity, format, args);
+    process_printv(format, args);
+    process_print("\n");
     va_end(args);
 }
 
@@ -713,6 +710,37 @@ bool process_visible(uint32_t *generation)
 
     console_unlock();
     return visible;
+}
+
+/**
+ * @brief Format and print process output only when it is visible.
+ * @param format printf-style format string.
+ * @param args Values for the format string.
+ * @returns None.
+ */
+void process_printv(const char *format, va_list args)
+{
+    struct process_context *context = current_context();
+    if (!context && process_current_id())
+    {
+        return;
+    }
+
+    struct process_session *session = context ? context->session : NULL;
+    if (session && session->output_block != PROCESS_OUTPUT_LOCKED && !output_visible(session))
+    {
+        return;
+    }
+
+    char text[384];
+    int length = vsnprintf(text, sizeof text, format, args);
+    if (length < 0 || (size_t)length >= sizeof text)
+    {
+        write_session_text(session, "process: output too long\n");
+        return;
+    }
+
+    write_session_text(session, text);
 }
 
 /**
