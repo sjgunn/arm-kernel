@@ -6,7 +6,9 @@
 #include "hardware/clocks.h"
 #include "hardware/exception.h"
 #include "hardware/gpio.h"
+#include "hardware/i2c.h"
 #include "hardware/irq.h"
+#include "hardware/structs/io_bank0.h"
 #include "hardware/pio.h"
 #include "hardware/spi.h"
 #include "hardware/regs/addressmap.h"
@@ -92,11 +94,13 @@ struct pio_resource
 
 static struct pio_resource pio_resources[KERNEL_MAX_PIO]; // SDK state machines in hardware handle order.
 static bool spi_initialized[2]; // Whether each SPI bus was initialized by the kernel.
+static bool i2c_initialized[2]; // Whether each I2C bus was initialized by the kernel.
 
 _Static_assert(SIO_GPIO_HI_OE_SET_OFFSET + 4 <= MPU_SIO_GPIO_SIZE, "GPIO output-enable registers must be mapped");
 _Static_assert(SIO_FIFO_ST_OFFSET >= MPU_SIO_GPIO_SIZE, "SIO FIFO must remain privileged");
 _Static_assert(SIO_SPINLOCK_ST_OFFSET >= MPU_SIO_GPIO_SIZE, "SIO spinlocks must remain privileged");
 _Static_assert(REG_ALIAS_CLR_BITS + 0x100 <= MPU_GPIO_BANK_SIZE, "GPIO atomic aliases must be mapped");
+_Static_assert(KERNEL_PWM_SLICES == NUM_PWM_SLICES, "PWM bus locks must cover all RP2350 slices");
 _Static_assert(SPI0_BASE < SPI1_BASE && SPI1_BASE < I2C0_BASE && I2C0_BASE < I2C1_BASE &&
                I2C1_BASE < ADC_BASE && ADC_BASE < PWM_BASE && PWM_BASE + 0x8000 == TIMER0_BASE,
                "peripheral MPU region must include SPI, I2C, ADC and PWM but exclude timers");
@@ -108,6 +112,7 @@ _Static_assert(SPI0_BASE < SPI1_BASE && SPI1_BASE < I2C0_BASE && I2C0_BASE < I2C
  * @returns Negative microsecond delay to repeat, or zero to stop.
  */
 static int64_t alarm_callback(alarm_id_t id, void *arg);
+static void gpio_irq_callback(uint gpio, uint32_t events);
 static void mpu_init(void);
 static uint32_t fault_pc(const uint32_t *frame);
 static uint32_t fault_address(uint32_t cfsr);
@@ -125,6 +130,17 @@ static int64_t alarm_callback(alarm_id_t id, void *arg)
 {
     (void)id;
     return kernel_alarm_fired((uint32_t)(uintptr_t)arg);
+}
+
+/**
+ * @brief Forward GPIO edge events to the kernel without running process code in IRQ context.
+ * @param gpio GPIO number.
+ * @param events Edge event mask.
+ * @returns None.
+ */
+static void gpio_irq_callback(uint gpio, uint32_t events)
+{
+    kernel_gpio_irq_fired(gpio, events);
 }
 
 /**
@@ -378,6 +394,69 @@ uint32_t arch_spi_get_baudrate(unsigned bus)
     uint32_t actual = spi_initialized[bus] ? spi_get_baudrate(bus == 0 ? spi0 : spi1) : 0;
     arch_unlock(lock);
     return actual;
+}
+
+/**
+ * @brief Initialize an I2C bus, or change its baud without resetting an initialized bus.
+ * @param bus I2C bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid.
+ */
+uint32_t arch_i2c_init(unsigned bus, uint32_t baudrate)
+{
+    if (bus > 1 || baudrate < 10000 || baudrate > 1000000)
+    {
+        return 0;
+    }
+
+    uint32_t clock = clock_get_hz(clk_sys);
+    uint32_t period = (clock + baudrate / 2) / baudrate;
+    uint32_t low = period * 3 / 5;
+    uint32_t high = period - low;
+    if (high < 8 || low < 8 || high > 0xffff || low > 0xffff)
+    {
+        return 0;
+    }
+
+    uint32_t lock = arch_lock();
+    i2c_inst_t *i2c = bus == 0 ? i2c0 : i2c1;
+    uint32_t actual = i2c_initialized[bus] ? i2c_set_baudrate(i2c, baudrate) : i2c_init(i2c, baudrate);
+    i2c_initialized[bus] = true;
+    arch_unlock(lock);
+    return actual;
+}
+
+/**
+ * @brief Enable a GPIO edge interrupt on core zero.
+ * @param pin GPIO number.
+ * @param events Edge event mask.
+ * @returns True when enabled.
+ */
+bool arch_gpio_irq_open(unsigned pin, uint32_t events)
+{
+    if (pin >= NUM_BANK0_GPIOS)
+    {
+        return false;
+    }
+
+    gpio_acknowledge_irq(pin, events);
+    hw_set_bits(&io_bank0_hw->proc0_irq_ctrl.inte[pin / 8], events << (4 * (pin % 8)));
+    return true;
+}
+
+/**
+ * @brief Disable a GPIO edge interrupt on core zero.
+ * @param pin GPIO number.
+ * @param events Edge event mask.
+ * @returns None.
+ */
+void arch_gpio_irq_close(unsigned pin, uint32_t events)
+{
+    if (pin < NUM_BANK0_GPIOS)
+    {
+        hw_clear_bits(&io_bank0_hw->proc0_irq_ctrl.inte[pin / 8], events << (4 * (pin % 8)));
+        gpio_acknowledge_irq(pin, events);
+    }
 }
 
 /**
@@ -926,6 +1005,9 @@ __attribute__((noreturn)) static void start_this_core(void)
  */
 void arch_start(void)
 {
+    gpio_set_irq_callback(gpio_irq_callback);
+    irq_set_priority(IO_IRQ_BANK0, PICO_DEFAULT_IRQ_PRIORITY);
+    irq_set_enabled(IO_IRQ_BANK0, true);
     spin_lock_claim(PICO_SPINLOCK_ID_OS1);
     spin_lock_claim(PICO_SPINLOCK_ID_OS2);
     // The pico-sdk wakes core 1 and has it call start_this_core() on a stack

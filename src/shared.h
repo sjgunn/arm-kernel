@@ -12,6 +12,8 @@
 #define SHARED_KEY_SIZE 25          // Shared key capacity including terminator.
 #define SHARED_VALUE_MAX_SIZE 256   // Maximum shared payload length.
 #define SHARED_VALUE_HEADER_SIZE 43 // Packed shared header size.
+#define SHARED_VIEW_HEADER_SIZE 32  // Aligned, directly readable shared-view header size.
+#define SHARED_CACHE_REGION_SIZE ((SHARED_POOL_SIZE + 31) / 32 * 32) // MPU-aligned cache backing size.
 
 /**
  * @brief Supported packed shared-value types.
@@ -72,6 +74,24 @@ typedef struct shared_memory_value shared_memory_value_t;
 
 _Static_assert(sizeof(struct shared_memory_value) == SHARED_VALUE_HEADER_SIZE, "shared value header must stay packed");
 _Static_assert(offsetof(struct shared_memory_value, value) == SHARED_VALUE_HEADER_SIZE, "shared value payload must follow the header");
+
+/**
+ * @brief Aligned, read-only-by-convention snapshot exposed to processes.
+ */
+struct shared_view
+{
+    uint32_t sequence; // Even when stable, odd while the kernel is publishing.
+    uint32_t count; // Successful publications.
+    uint64_t timestamp; // Publication timestamp in microseconds.
+    uint32_t len; // Current published payload length.
+    uint32_t max_len; // Registered payload capacity.
+    uint32_t type; // Shared value type.
+    uint32_t reserved; // Reserved for future metadata.
+    uint8_t value[]; // Aligned payload; use shared_view_read for a consistent copy.
+};
+
+_Static_assert(sizeof(struct shared_view) == SHARED_VIEW_HEADER_SIZE, "shared view header must stay aligned");
+_Static_assert(offsetof(struct shared_view, value) == SHARED_VIEW_HEADER_SIZE, "shared view payload must be aligned");
 
 /**
  * @brief Shared dictionary capacity and usage snapshot.
@@ -196,6 +216,76 @@ enum shared_status shared_publish_result(const char *key, const void *value, siz
  * @returns Status code describing the result.
  */
 enum shared_status shared_read_result(const char *key, struct shared_memory_value *out, size_t capacity);
+
+/**
+ * @brief Resolve a registered key to a stable, directly readable shared view.
+ * @param key Shared value key.
+ * @returns Stable view pointer, or NULL when the key is invalid or unregistered.
+ */
+const struct shared_view *shared_lookup(const char *key);
+
+/**
+ * @brief Copy a consistent value from a shared view without a syscall.
+ * @param view Pointer returned by shared_lookup.
+ * @param out Destination for the payload.
+ * @param capacity Destination capacity in bytes.
+ * @param length Destination for the published length; zero means unpublished.
+ * @returns True when a stable value fits; false for invalid arguments or insufficient capacity.
+ */
+static inline bool shared_view_read(const struct shared_view *view, void *out, size_t capacity, size_t *length)
+{
+    if (!view || !out || !length)
+    {
+        return false;
+    }
+
+    for (;;)
+    {
+        uint32_t sequence = __atomic_load_n(&view->sequence, __ATOMIC_ACQUIRE);
+        if (sequence & 1u)
+        {
+            continue;
+        }
+
+        size_t len = view->len;
+        size_t fixed = shared_type_size((enum shared_type)view->type);
+        size_t copy = len ? len : fixed;
+        if (view->type < SHARED_TYPE_BOOL || view->type > SHARED_TYPE_BYTES || view->max_len > SHARED_VALUE_MAX_SIZE ||
+            len > view->max_len || (fixed && view->max_len != fixed))
+        {
+            if (sequence == __atomic_load_n(&view->sequence, __ATOMIC_SEQ_CST))
+            {
+                return false;
+            }
+
+            continue;
+        }
+
+        if (copy > capacity)
+        {
+            if (sequence == __atomic_load_n(&view->sequence, __ATOMIC_SEQ_CST))
+            {
+                return false;
+            }
+
+            continue;
+        }
+
+        if (copy)
+        {
+            for (size_t i = 0; i < copy; i++)
+            {
+                ((uint8_t *)out)[i] = len ? view->value[i] : 0;
+            }
+        }
+
+        if (sequence == __atomic_load_n(&view->sequence, __ATOMIC_SEQ_CST))
+        {
+            *length = len;
+            return true;
+        }
+    }
+}
 
 /**
  * @brief Handle snapshot result for the packed shared-value pool.

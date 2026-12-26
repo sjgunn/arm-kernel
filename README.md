@@ -6,8 +6,8 @@ unprivileged and have private stacks and heaps. The trusted console starts at
 boot and provides UART and optional USB serial access.
 
 RP2040 and RP2350 RISC-V are not supported. The `v0.1` branch is the earlier
-snapshot; `main` is the current implementation (1.02). See
-[CHANGELOG.md](CHANGELOG.md) for the differences between 1.00, 1.01 and 1.02.
+snapshot; `main` is the current implementation (1.03). See
+[CHANGELOG.md](CHANGELOG.md) for the differences between 1.00, 1.01, 1.02 and 1.03.
 
 ## Why this project exists
 
@@ -31,8 +31,9 @@ tasks a familiar way to run and report what they are doing.
   private process memory help contain a faulty app rather than letting it
   corrupt neighboring processes.
 - **Visible diagnostics.** Kernel and process messages capture errors and
-  warnings in `dmesg`. The current log is volatile; persistent logging is a
-  possible future addition.
+  warnings in `dmesg`. Process crashes are always logged; they are printed to
+  the console only when that process owns it (foreground or attached). The
+  current log is volatile; persistent logging is a possible future addition.
 - **A shared view of data.** The key-based shared-value dictionary lets apps
   publish values for others to read. `shared` shows a snapshot; `watch shared`
   refreshes it continuously. It can hold scalar values, strings and byte
@@ -50,16 +51,16 @@ tasks a familiar way to run and report what they are doing.
   bootloader mode without a custom bootloader. A future updater could validate
   firmware before writing it and provide recovery if an update leaves the
   device unbootable, such as a BOOTSEL/flash-pin recovery path at power-up.
-- **Multi-Threadded** The apps can be writted in a singular fashion. They don't
+- **Multi-Threadded** The apps can be writted in a keep-it-simple fashion. They don't
    need to know what other apps are doing, their timing mechanics etc. The
    simply just need know how to do their own job!
 
 ### Where this can lead
 
-Sensor apps can be written like small, reusable components: a command line
-could select the SPI channel, chip select, frequency and shared key for the
-result. The same firmware could then serve many different circuit boards by using
-their own configuration file. A central key-based settings area could let a main
+Sensor apps can be written like small, reusable components: command line
+configuration selects the SPI channel, chip select, frequency and shared key for the
+result. The same firmware could then serve many different circuit boards by simply
+changing the configuration file. A central key-based settings area could let a main
 application read sensor values and make decisions, or let a communications
 app relay them to another processor, such as an STM32 driving a graphical
 interface.
@@ -112,7 +113,8 @@ as `PICO RP2350 Kernel Console`, retaining USB ID `2e8a:0009`.
 | `thread [-n N]` | Run nested workers for 20 seconds, up to available slots |
 | `counter [period_ms]` | Periodically publish a counter in shared memory |
 | `blink [--alarm] [period_ms]` | Toggle Pico 2 GPIO25; default 250 ms |
-| `hx711 --clock_pin <pin> --data_pin <pin> --key <key> [--gain <gain>]` | Read an HX711 via PIO; gain 128 (A), 32 (B), or 64 (A) |
+| `hx711 --clock <pin> --data <pin> --key <key> [--gain <gain>]` | Read an HX711 via PIO; gain 128 (A), 32 (B), or 64 (A) |
+| `cst816d (--irq <pin>|--no-irq) [--baud <hz>] [--key <prefix>] [--poll <ms>]` | Read the Waveshare touch controller and publish touch state/coordinates |
 | `startup` | List persistent startup entries |
 | `dmesg` | Print the kernel message ring, oldest first |
 | `reboot` | Reboot the flashed firmware |
@@ -148,6 +150,11 @@ nested workers. The two cores use a shared round-robin cursor and one
 millisecond time slice. A thread may migrate between cores; it is never run
 on both at once. Idle threads are kernel-only execution contexts and cannot
 be killed. Process exit or forced kill releases child threads and resources.
+GPIO and hardware-alarm events wake their waiters into a FIFO ahead of normal
+ready threads. IRQ-woken threads run in event order, then return to normal
+round-robin scheduling. Each core gives a normal ready thread a turn after an
+IRQ turn, so sustained IRQ traffic cannot starve ordinary work. Ordinary
+semaphore and mutex wakes are not prioritized.
 Graceful cancellation is cooperative; apps must observe `process_cancelled()`.
 `kernel_load_info()` reports measured idle microseconds per core.
 
@@ -165,6 +172,11 @@ the kernel does not reserve individual pins. The SIO FIFO and spinlocks remain
 privileged. `blink` uses GPIO25 on Pico 2; Pico 2 W uses a wireless-chip LED
 instead and is not supported by that app.
 
+`kernel_gpio_irq_open(pin, events)` claims rising/falling GPIO edges for a
+process; `kernel_gpio_irq_wait(handle, timeout_ms)` wakes on an event or
+timeout, and `kernel_gpio_irq_close(handle)` releases it. The kernel signals
+the process from the IRQ handler but never runs application code there.
+
 The SPI0/1, I2C0/1, ADC and PWM register blocks are mapped as device memory.
 SPI formatting and transfers can use native SDK calls without an SVC. Reset
 and clock registers remain privileged, so apps use `kernel_spi_init(bus, baud)`,
@@ -177,12 +189,44 @@ The SDK SPI transfer functions are placed in executable flash for processes.
 SPI buses are shared, so apps must coordinate if using the same bus. The
 MAX31865 driver uses software chip select; for example, on Pico 2 SPI0 use
 `max31865 --spi 0 --mosi 7 --miso 4 --sclk 6 --cs 9 --key Fuel [--baud 1000000]`.
+Use `kernel_bus_lock(KERNEL_BUS_SPI, bus)` or `kernel_bus_lock(KERNEL_BUS_I2C, bus)`
+around a complete transaction, including chip select and any repeated START,
+then `kernel_bus_unlock()`. Hold it during baud/format changes too. The locks
+are kernel-owned, cancelable, and automatically released on thread exit.
+PWM has no bus-wide transaction lock; separate slices are independent, but
+channels on one slice share its divider and wrap, so coordinate those settings
+with `kernel_bus_lock(KERNEL_BUS_PWM, slice)` when sharing a slice.
 The driver performs one-shot conversions and publishes `NaN` for temperature
 and resistance when the sensor reports a fault; the raw code and fault status
 remain available for diagnostics.
-I2C, ADC and PWM initialization is not enabled by this mapping alone; their
+I2C is initialized by apps through `kernel_i2c_init(bus, baud)`. ADC and PWM
+initialization is not enabled by this mapping alone; their
 drivers must arrange any privileged setup separately. The timers remain
 privileged.
+
+## Waveshare RP2350-Touch-LCD-2
+
+This board uses the RP2350A and has 16 MiB of flash. Build with
+`cmake -S . -B build-waveshare -DPICO_BOARD=waveshare_rp2350_touch_lcd_2`
+then `cmake --build build-waveshare`. The board header also configures UART0
+on GP0/GP1 and I2C0 on GP12 SDA / GP13 SCL.
+
+`cst816d` reads the onboard CST816D at address `0x15` and publishes
+`touch:pressed` (bool), `touch:x` (u16), and `touch:y` (u16). The default
+output size is 320x240; `--width <pixels>` and `--height <pixels>` scale the
+coordinates to another size, with the panel orientation retained.
+Use `--key <prefix>` to change `touch` and `--poll <ms>` to change the
+default 100 ms idle fallback interval. While pressed, the fallback is capped
+at 20 ms so releases are detected promptly. `--baud <hz>` selects 10,000–400,000 Hz;
+the default is 400,000 Hz. This changes the shared I2C bus speed, so choose
+a rate supported by any other devices on it. Choose `--irq <pin>` (GP29 on
+Waveshare) for rising/falling edge wakeups, or `--no-irq` for polling only;
+one of these is required.
+Coordinates are retained on release; `touch:pressed`
+becomes false. The driver does not touch reset unless `--reset <pin>` is
+provided; on Waveshare GP20 is shared with the LCD and pulsing it resets both.
+The ST7789T3 display is not driven by this command. For example:
+`cst816d --irq 29 --width 320 --height 240`.
 
 `kernel_clock_hz()` exposes the configured system clock without a syscall.
 `wait_us()` uses it with the Pico SDK cycle-based busy-wait helper for short
@@ -197,8 +241,17 @@ update count and packed payload. The maximum payload is 256 bytes. Scalars
 are little-endian; strings and byte arrays preserve their bytes.
 
 - `shared_register(key, type, max_len)` is idempotent for matching type and capacity.
+- Unpublished scalar values display as `0`; registration does not increment
+  their publication count or set a timestamp.
 - `shared_publish(key, value, len)` rejects oversized data and increments the per-key count.
 - `shared_read(key, out, capacity)` and `shared_snapshot(index, out, capacity)` retrieve values.
+- `shared_lookup(key)` resolves a registered key once to a stable
+  `const struct shared_view *`; `shared_view_read(view, out, capacity, &len)`
+  then copies a consistent value without further SVCs. The view is read-only
+  by convention; publish through the kernel. Registration and publication
+  remain SVC-backed.
+- For example, resolve `touch:x` once, then call `shared_view_read()` with a
+  `uint16_t` destination. A lookup returns `NULL` until the key is registered.
 - `shared_count()` and `shared_info()` report pool usage.
 
 Registration and publication are atomic across cores. The pool is separate
@@ -210,10 +263,11 @@ from fixed shared RAM used by the console and process registry.
 
 ```text
 startup
-startup add counter 100
-startup disable 0
-startup enable 0
-startup delete 0
+startup --add --restart 1 counter 100
+startup --disable 0
+startup --enable 0
+startup --restart 0 0
+startup --delete 0
 ```
 
 Indices are zero-based and reused after deletion. New entries are enabled;
@@ -235,6 +289,13 @@ Commands can contain up to 200 characters.
 Enabled commands launch in index order; normal apps run in the background
 and shell commands run in the console. Launches and arguments are logged
 to `dmesg`.
+`--restart 1` immediately after `--add` enables automatic restart for a
+background startup app; `0` disables it. Later `--restart` tokens are passed
+to the app unchanged. Change an existing entry with
+`startup --restart <index> <0|1>`. Faults and nonzero app exits trigger retries
+after 0, 50, 200, 500 and 1000 ms; after five retries, another crash stops
+automatic restarts. Normal exits, graceful cancellation and forced kills do
+not restart. Shell commands cannot be configured to restart.
 
 ## Hardware alarms
 
@@ -253,8 +314,8 @@ extra pulses without CPU timing. The kernel claims and releases the state
 machine for the process; the app polls its FIFO and publishes signed
 `SHARED_TYPE_I32` readings. The default is channel A/gain 128; gain 32
 selects channel B and gain 64 selects channel A. For example:
-`hx711 --clock_pin 4 --data_pin 5 --key test` or
-`hx711 --data_pin 5 --key test --gain 64 --clock_pin 4`. The key may also be
+`hx711 --clock 4 --data 5 --key test` or
+`hx711 --data 5 --key test --gain 64 --clock 4`. The key may also be
 positional. The startup message shows the PIO block and state machine assigned
 to the process, plus the 1-based handle. The clock pin is held low
 when the driver exits. The converter's timing is independent of scheduler

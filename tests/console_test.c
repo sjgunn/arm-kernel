@@ -121,6 +121,11 @@ void startup_run(void)
     startup_runs++;
 }
 
+void startup_poll(void)
+{
+    assert(locked);
+}
+
 // Stand-ins for the apps: `echo` is a shell app, `fg` starts a foreground app
 bool process_command(int argc, char **argv)
 {

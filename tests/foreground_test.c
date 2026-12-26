@@ -6,9 +6,22 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../src/kernel.h"
+#if __SIZEOF_POINTER__ == 8
+#undef KERNEL_SHARED_RESERVED_SIZE
+#undef KERNEL_SHARED_SIZE
+#define KERNEL_SHARED_RESERVED_SIZE 32768
+#define KERNEL_SHARED_SIZE (KERNEL_SHARED_RESERVED_SIZE + 2048)
+#endif
+
 #define main processes_main
 #include "../src/process.c"
 #undef main
+
+void kernel_process_exit_code(int code)
+{
+    (void)code;
+}
 
 static uint8_t shared[KERNEL_SHARED_SIZE] __attribute__((aligned(8)));
 
@@ -29,6 +42,12 @@ static bool locked;
 static unsigned console_locks;
 static char logged_category[32], logged_text[100];
 static enum severity logged_severity;
+static uint32_t kernel_foreground;
+
+void kernel_set_foreground_process(uint32_t id)
+{
+    kernel_foreground = id;
+}
 
 void kernel_messagev(const char *category, enum severity severity, const char *format, va_list args)
 {
@@ -335,6 +354,7 @@ int main(void)
     assert(startup_listed && !process_name_at(name_count));
     // A foreground app is shown and gets the keys. Ctrl-C asks it to stop.
     uint32_t id = start("top", true);
+    assert(kernel_foreground == id);
     assert(strcmp(logged_category, "process") != 0);
     unsigned locks = console_locks;
     process_print_begin();
@@ -356,9 +376,11 @@ int main(void)
     process_poll();
     console_unlock();
     assert(!process_foreground_running());
+    assert(!kernel_foreground);
 
     // A background app is not shown and gets no keys
     id = start("top", false);
+    assert(!kernel_foreground);
     assert(!process_visible(&generation) && generation > previous);
     previous = generation;
     assert(!type('x'));
@@ -373,6 +395,7 @@ int main(void)
     // Attached, it is shown and gets the keys
     assert(!attach(id + 1) && !process_foreground_running());
     assert(attach(id) && process_foreground_running());
+    assert(kernel_foreground == id);
     assert(process_visible(&generation) && generation > previous);
     previous = generation;
     assert(type('y'));
@@ -380,6 +403,7 @@ int main(void)
 
     // Ctrl-C detaches it, and does not ask it to stop
     assert(type(0x03) && !process_foreground_running());
+    assert(!kernel_foreground);
     assert(!process_visible(&generation) && generation > previous);
     assert(alive && !cancel_requested);
     assert(!type('z'));
@@ -434,12 +458,16 @@ int main(void)
     state->shell_owner = process_current_id();
     state->shell_active = true;
     assert(process_id() == 0);
+    console_lock();
     process_message(SEVERITY_WARNING, "tid %u is %s", 42, "gone");
+    console_unlock();
     assert(strcmp(logged_category, "kill") == 0 && strcmp(logged_text, "tid 42 is gone") == 0);
     assert(logged_severity == SEVERITY_WARNING);
     state->shell_active = false;
     alive = false;
+    console_lock();
     process_message(SEVERITY_NORMAL, "plain");
+    console_unlock();
     assert(strcmp(logged_category, "console") == 0 && strcmp(logged_text, "plain") == 0);
     alive = true;
     process_message(SEVERITY_ERROR, "value %d", 17);

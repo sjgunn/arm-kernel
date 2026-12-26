@@ -31,8 +31,22 @@
 #define KERNEL_MESSAGE_TEXT_SIZE 128                                  // Maximum copied message text bytes.
 #define KERNEL_PIO_STATE_MACHINES 4                                   // State machines per RP2350 PIO block.
 #define KERNEL_MAX_PIO (3 * KERNEL_PIO_STATE_MACHINES)                // Three RP2350 PIO blocks.
+#define KERNEL_PWM_SLICES 12                                          // RP2350 PWM slices; each has two channels.
+#define KERNEL_MAX_GPIO_IRQ 48                                       // Maximum RP2350 GPIO bank pins.
+#define KERNEL_GPIO_IRQ_FALL 0x04u                                   // GPIO falling-edge event.
+#define KERNEL_GPIO_IRQ_RISE 0x08u                                   // GPIO rising-edge event.
 
 typedef void (*process_entry_t)(void *arg);
+
+/**
+ * @brief Shared peripheral resources that require transaction/configuration coordination.
+ */
+enum kernel_bus
+{
+    KERNEL_BUS_I2C, // I2C controller index 0 or 1.
+    KERNEL_BUS_SPI, // SPI controller index 0 or 1.
+    KERNEL_BUS_PWM, // PWM slice index 0 through 11.
+};
 
 /**
  * @brief Flash-resident PIO program and state-machine configuration.
@@ -75,6 +89,18 @@ typedef enum process_state
     PROCESS_BLOCKED,  // Waiting for a synchronization object.
     PROCESS_EXITING,  // Terminated but still leaving its core.
 } process_state_t;
+
+/**
+ * @brief Recorded outcome of a process owner.
+ */
+enum process_exit_reason
+{
+    PROCESS_EXIT_UNKNOWN, // No recorded outcome.
+    PROCESS_EXIT_NORMAL, // Entry returned successfully.
+    PROCESS_EXIT_CRASHED, // Fault or nonzero entry result.
+    PROCESS_EXIT_CANCELLED, // Graceful cancellation.
+    PROCESS_EXIT_KILLED, // Forced termination.
+};
 
 /**
  * @brief Kernel ticks and per-core idle measurements.
@@ -151,6 +177,9 @@ struct thread
     uint32_t process_id;                         // owner process ID; equal to id for the initial thread
     uint32_t parent_id;                          // thread that spawned it; zero for initial threads and idle threads
     bool process_owner;                          // Whether this thread is the process initial thread.
+    bool wait_timed;                             // Whether a blocked wait has a scheduler deadline.
+    bool wait_expired;                           // Whether the latest timed wait reached its deadline.
+    bool irq_queued;                             // Whether this thread is queued for IRQ-priority scheduling.
     void *thread_stack_allocation;               // Original allocation pointer for a nested thread stack.
 };
 
@@ -386,6 +415,27 @@ void process_set_storage(void *storage);
 bool process_exists(uint32_t id);
 
 /**
+ * @brief Set the foreground process owner for fault visibility (privileged callers only).
+ * @param id Foreground process owner ID, or zero when no process owns the console.
+ * @returns None.
+ */
+void kernel_set_foreground_process(uint32_t id);
+
+/**
+ * @brief Return the recorded outcome of a process owner.
+ * @param id Process owner ID.
+ * @returns Recorded outcome, or PROCESS_EXIT_UNKNOWN when unavailable.
+ */
+enum process_exit_reason kernel_process_exit_reason(uint32_t id);
+
+/**
+ * @brief Record a nonzero app entry result as a process crash.
+ * @param code App entry return code.
+ * @returns None.
+ */
+void kernel_process_exit_code(int code);
+
+/**
  * @brief Perform current id for process management.
  * @returns Result of the operation.
  */
@@ -451,6 +501,30 @@ bool kernel_mutex_lock_cancelable(struct kernel_mutex *m);
  * @returns None.
  */
 void kernel_mutex_unlock(struct kernel_mutex *m);
+
+/**
+ * @brief Acquire a kernel-owned peripheral mutex, cancelably.
+ * @param bus Peripheral family.
+ * @param index Controller or PWM slice index.
+ * @returns True when acquired, false on cancellation or invalid resource.
+ */
+bool kernel_bus_lock(enum kernel_bus bus, unsigned index);
+
+/**
+ * @brief Try to acquire a kernel-owned peripheral mutex without waiting.
+ * @param bus Peripheral family.
+ * @param index Controller or PWM slice index.
+ * @returns True when acquired, false when busy or invalid.
+ */
+bool kernel_bus_try_lock(enum kernel_bus bus, unsigned index);
+
+/**
+ * @brief Release a kernel-owned peripheral mutex held by the calling thread.
+ * @param bus Peripheral family.
+ * @param index Controller or PWM slice index.
+ * @returns True when released, false if invalid or not owned.
+ */
+bool kernel_bus_unlock(enum kernel_bus bus, unsigned index);
 
 /**
  * @brief Perform semaphore wait for the kernel.
@@ -614,6 +688,37 @@ uint32_t kernel_spi_set_baudrate(unsigned bus, uint32_t baudrate);
  * @returns Actual baud rate, or zero when invalid or uninitialized.
  */
 uint32_t kernel_spi_get_baudrate(unsigned bus);
+
+/**
+ * @brief Initialize an I2C bus, or change its baud without resetting an initialized bus.
+ * @param bus I2C bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid.
+ */
+uint32_t kernel_i2c_init(unsigned bus, uint32_t baudrate);
+
+/**
+ * @brief Claim a GPIO edge interrupt for the calling process.
+ * @param pin GPIO number.
+ * @param events KERNEL_GPIO_IRQ_FALL and/or KERNEL_GPIO_IRQ_RISE.
+ * @returns One-based handle, or zero when invalid or already owned.
+ */
+uint32_t kernel_gpio_irq_open(unsigned pin, uint32_t events);
+
+/**
+ * @brief Wait for a GPIO edge event or a scheduler timeout.
+ * @param handle Process-owned GPIO IRQ handle.
+ * @param timeout_ms Maximum wait in milliseconds; zero checks without blocking.
+ * @returns True on an event, false on timeout, cancellation or invalid handle.
+ */
+bool kernel_gpio_irq_wait(uint32_t handle, uint32_t timeout_ms);
+
+/**
+ * @brief Release a GPIO edge interrupt owned by the calling process.
+ * @param handle Process-owned GPIO IRQ handle.
+ * @returns True when released, false if invalid or not owned.
+ */
+bool kernel_gpio_irq_close(uint32_t handle);
 
 /**
  * @brief Perform cpu info for the kernel.

@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define main shared_main
-#include "../src/apps/shared.c"
+#include "../src/apps/system/shared.c"
 #undef main
 
 static char output[4096];
@@ -78,7 +78,7 @@ bool process_parse_int(const char *text, uint32_t *value)
 
 enum shared_status shared_info_result(struct shared_pool_info *info)
 {
-    *info = (struct shared_pool_info){.capacity = SHARED_POOL_SIZE, .used = 200, .count = 3, .now_us = 2001234};
+    *info = (struct shared_pool_info){.capacity = SHARED_POOL_SIZE, .used = 200, .count = 4, .now_us = 2001234};
     return SHARED_OK;
 }
 
@@ -115,6 +115,16 @@ static enum shared_status mock_entry(uint32_t index, struct shared_memory_value 
         out->max_len = out->len = 8;
         static const uint8_t can[] = {1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
         memcpy(out->value, can, sizeof can);
+    }
+
+    else if (index == 3)
+    {
+        strcpy(out->key, "touch");
+        out->type = SHARED_TYPE_BOOL;
+        out->max_len = 1;
+        out->len = 0;
+        out->count = 0;
+        out->value[0] = 0xa5;
     }
 
     else
@@ -174,11 +184,14 @@ int main(void)
 {
     char *list[] = {"shared"};
     assert(app_shared.entry(1, list) == EXIT_SUCCESS);
-    assert(strstr(output, "3 entries, 200/4096 bytes"));
-    assert(strstr(output, "IDX") && strstr(output, "KEY") && strstr(output, "TYPE") && strstr(output, "LEN/MAX") && strstr(output, "COUNT") && strstr(output, "VALUE / HEX"));
+    assert(strstr(output, "4 entries, 200/4096 bytes"));
+    assert(strstr(output, "INDEX") && strstr(output, "KEY") && strstr(output, "TYPE") && strstr(output, "LEN/MAX") && strstr(output, "COUNT") && strstr(output, "VALUE / HEX"));
     assert(strstr(output, "value") && strstr(output, "u32") && strstr(output, "305419896"));
     assert(strstr(output, "text") && strstr(output, "string") && strstr(output, "hello"));
     assert(strstr(output, "can.rx") && strstr(output, "bytes") && strstr(output, "01 23 45 67 89 ab cd ef"));
+    const char *touch = strstr(output, "touch");
+    assert(touch && strstr(touch, "bool") && strstr(touch, "0/  1") && strstr(touch, "0"));
+    assert(!strstr(output, "-91"));
     assert(strstr(output, "  0 ") && strstr(output, "  1 ") && strstr(output, "  2 "));
     assert(strstr(output, " 2.000"));
     assert(!strstr(strstr(output, "value") + 1, "value"));
@@ -186,6 +199,14 @@ int main(void)
     assert(!strstr(strstr(output, "can.rx") + 1, "can.rx"));
     assert(!in_block);
     assert(sleeps == 0 && begins == 0 && ends == 0);
+    uint8_t buffer[SHARED_VALUE_HEADER_SIZE + 1] = {0};
+    struct shared_memory_value *flag = (struct shared_memory_value *)buffer;
+    flag->type = SHARED_TYPE_BOOL;
+    flag->len = 1;
+    flag->value[0] = 1;
+    char value[8];
+    format_value(flag, value, sizeof value);
+    assert(strcmp(value, "1") == 0);
     for (const char *line = output; *line; line = strchr(line, '\n') + 1)
     {
         unsigned width = visible_width(line);

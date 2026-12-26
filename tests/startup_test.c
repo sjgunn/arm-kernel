@@ -15,6 +15,8 @@
 static uint8_t flash[2][4096] __attribute__((aligned(8)));
 static bool privileged = true, service = true, fail_write;
 static unsigned writes, launched, invoked, messages;
+static uint32_t now_ticks, next_pid = 42, live_pid, last_pid;
+static enum process_exit_reason exit_reason;
 static char output[2048], launched_name[32], launched_arg[32], invoked_name[32], invoked_arg[32];
 static char message[8][160];
 static enum severity severity[8];
@@ -86,7 +88,36 @@ uint32_t process_launch(const char *name, int argc, char **argv, bool foreground
     snprintf(launched_name, sizeof launched_name, "%s", name);
     snprintf(launched_arg, sizeof launched_arg, "%s", argc > 1 ? argv[1] : "");
     launched++;
-    return 42;
+    live_pid = next_pid++;
+    last_pid = live_pid;
+    exit_reason = PROCESS_EXIT_UNKNOWN;
+    return live_pid;
+}
+
+bool process_exists(uint32_t id)
+{
+    return id && id == live_pid;
+}
+
+bool process_kill(uint32_t id)
+{
+    if (!process_exists(id))
+    {
+        return false;
+    }
+
+    live_pid = 0;
+    return true;
+}
+
+uint32_t kernel_ticks(void)
+{
+    return now_ticks;
+}
+
+enum process_exit_reason kernel_process_exit_reason(uint32_t id)
+{
+    return id && id == last_pid ? exit_reason : PROCESS_EXIT_UNKNOWN;
 }
 
 bool process_invoke(const char *name, int argc, char **argv, int *result)
@@ -141,6 +172,34 @@ static void clear_output(void)
     output[0] = '\0';
 }
 
+static unsigned visible_width(const char *line)
+{
+    unsigned width = 0;
+    for (; *line && *line != '\n'; line++)
+    {
+        if (*line == '\x1b' && line[1] == '[')
+        {
+            line++;
+            while (line[1] && (unsigned char)line[1] < 0x40)
+            {
+                line++;
+            }
+
+            if (line[1])
+            {
+                line++;
+            }
+        }
+
+        else if (((unsigned char)*line & 0xc0) != 0x80)
+        {
+            width++;
+        }
+    }
+
+    return width;
+}
+
 static void reload(void)
 {
     loaded = ran = false;
@@ -155,6 +214,11 @@ static void reset(void)
     privileged = service = true;
     fail_write = false;
     writes = launched = invoked = messages = 0;
+    now_ticks = 0;
+    next_pid = 42;
+    live_pid = 0;
+    last_pid = 0;
+    exit_reason = PROCESS_EXIT_UNKNOWN;
     clear_output();
 }
 
@@ -244,26 +308,85 @@ int main(void)
     assert(startup_get(index, &entry) && strlen(entry.command) == CONSOLE_LINE_SIZE);
 
     reset();
+    assert(startup_add_with_restart(2, counter, true, &index) == STARTUP_OK);
+    assert(startup_get(index, &entry) && entry.restart);
+    startup_run();
+    assert(launched == 1 && runtime[index].pid == 42);
+    live_pid = 0;
+    exit_reason = PROCESS_EXIT_CRASHED;
+    startup_poll();
+    assert(launched == 2 && runtime[index].crashes == 1);
+    for (unsigned crash = 2; crash <= STARTUP_RESTART_LIMIT; crash++)
+    {
+        live_pid = 0;
+        exit_reason = PROCESS_EXIT_CRASHED;
+        unsigned before = launched;
+        startup_poll();
+        assert(launched == before && runtime[index].retrying);
+        uint32_t delay = restart_delays[crash - 1];
+        now_ticks += delay - 1;
+        startup_poll();
+        assert(launched == before);
+        now_ticks++;
+        startup_poll();
+        assert(launched == before + 1 && runtime[index].crashes == crash);
+    }
+
+    live_pid = 0;
+    exit_reason = PROCESS_EXIT_CRASHED;
+    unsigned before_limit = launched;
+    startup_poll();
+    assert(launched == before_limit && !runtime[index].retrying);
+    assert(strstr(message[messages - 1], "Restart limit reached"));
+
+    reset();
     char *list[] = {"startup"};
-    assert(app_startup.entry(1, list) == EXIT_SUCCESS && strstr(output, "INDEX") && strstr(output, "COMMAND") && strstr(output, "ENABLED"));
+    assert(app_startup.entry(1, list) == EXIT_SUCCESS && strstr(output, "INDEX") && strstr(output, "COMMAND") && strstr(output, "ENABLED") && strstr(output, "RESTART"));
+    for (const char *line = output; *line; line = strchr(line, '\n') + 1)
+    {
+        if (visible_width(line))
+        {
+            assert(visible_width(line) == 128);
+        }
+
+        if (!strchr(line, '\n'))
+        {
+            break;
+        }
+    }
+
     clear_output();
-    char *add[] = {"startup", "add", "counter", "100"};
-    assert(app_startup.entry(4, add) == EXIT_SUCCESS && strstr(output, "index 0"));
+    char *add[] = {"startup", "--add", "--restart", "1", "counter", "100"};
+    assert(app_startup.entry(6, add) == EXIT_SUCCESS && strstr(output, "index 0"));
+    assert(startup_get(0, &entry) && entry.restart);
     clear_output();
-    char *disable[] = {"startup", "disable", "0"};
+    char *restart[] = {"startup", "--restart", "0", "0"};
+    assert(app_startup.entry(4, restart) == EXIT_SUCCESS && strstr(output, "restart 0"));
+    assert(startup_get(0, &entry) && !entry.restart);
+    clear_output();
+    char *restart_on[] = {"startup", "--restart", "0", "1"};
+    assert(app_startup.entry(4, restart_on) == EXIT_SUCCESS && startup_get(0, &entry) && entry.restart);
+    clear_output();
+    char *disable[] = {"startup", "--disable", "0"};
     assert(app_startup.entry(3, disable) == EXIT_SUCCESS && strstr(output, "disabled"));
     clear_output();
     assert(app_startup.entry(1, list) == EXIT_SUCCESS && strstr(output, "counter 100") && strstr(output, "No"));
     clear_output();
-    char *enable[] = {"startup", "enable", "0"};
+    char *enable[] = {"startup", "--enable", "0"};
     assert(app_startup.entry(3, enable) == EXIT_SUCCESS && strstr(output, "enabled"));
     clear_output();
-    char *remove[] = {"startup", "delete", "0"};
+    char *remove[] = {"startup", "--delete", "0"};
     assert(app_startup.entry(3, remove) == EXIT_SUCCESS && strstr(output, "deleted"));
     clear_output();
-    char *bad[] = {"startup", "delete", "16"};
+    char *bad[] = {"startup", "--delete", "16"};
     assert(app_startup.entry(3, bad) == EXIT_FAILURE && strstr(output, "invalid"));
     clear_output();
+    reset();
+    char *command_arg[] = {"startup", "--add", "counter", "--restart", "1"};
+    assert(app_startup.entry(5, command_arg) == EXIT_SUCCESS);
+    assert(startup_get(0, &entry) && !entry.restart && strcmp(entry.command, "counter --restart 1") == 0);
+    char *missing_command[] = {"startup", "--add", "--restart", "1"};
+    assert(app_startup.entry(4, missing_command) == EXIT_FAILURE);
     service = false;
     assert(app_startup.entry(1, list) == EXIT_FAILURE && strstr(output, "console"));
 

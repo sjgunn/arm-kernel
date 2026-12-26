@@ -145,6 +145,26 @@ uint32_t arch_spi_get_baudrate(unsigned bus)
     return 0;
 }
 
+uint32_t arch_i2c_init(unsigned bus, uint32_t baudrate)
+{
+    (void)bus;
+    (void)baudrate;
+    return 0;
+}
+
+bool arch_gpio_irq_open(unsigned pin, uint32_t events)
+{
+    (void)pin;
+    (void)events;
+    return false;
+}
+
+void arch_gpio_irq_close(unsigned pin, uint32_t events)
+{
+    (void)pin;
+    (void)events;
+}
+
 int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
 {
     (void)period;

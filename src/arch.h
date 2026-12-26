@@ -91,6 +91,16 @@ enum kernel_syscall
     KERNEL_SYSCALL_SPI_DEINIT, // Disable and reset an SPI bus.
     KERNEL_SYSCALL_SPI_SET_BAUDRATE, // Set an initialized SPI bus baud rate.
     KERNEL_SYSCALL_SPI_GET_BAUDRATE, // Read an initialized SPI bus baud rate.
+    KERNEL_SYSCALL_I2C_INIT, // Initialize an I2C bus at a requested baud rate.
+    KERNEL_SYSCALL_GPIO_IRQ_OPEN, // Claim a GPIO edge interrupt for the calling process.
+    KERNEL_SYSCALL_GPIO_IRQ_WAIT, // Wait for a GPIO edge interrupt or timeout.
+    KERNEL_SYSCALL_GPIO_IRQ_CLOSE, // Release a process-owned GPIO edge interrupt.
+    KERNEL_SYSCALL_SHARED_LOOKUP, // Resolve a key to a stable shared view.
+    KERNEL_SYSCALL_BUS_LOCK, // Acquire a kernel-owned peripheral mutex.
+    KERNEL_SYSCALL_BUS_TRY_LOCK, // Try to acquire a kernel-owned peripheral mutex.
+    KERNEL_SYSCALL_BUS_UNLOCK, // Release a kernel-owned peripheral mutex.
+    KERNEL_SYSCALL_PROCESS_EXIT_REASON, // Read a recorded process outcome.
+    KERNEL_SYSCALL_PROCESS_EXIT_CODE, // Record a nonzero app entry result.
 };
 
 /**
@@ -219,6 +229,38 @@ uint32_t arch_spi_set_baudrate(unsigned bus, uint32_t baudrate);
  * @returns Actual baud rate, or zero when invalid or uninitialized.
  */
 uint32_t arch_spi_get_baudrate(unsigned bus);
+
+/**
+ * @brief Initialize an I2C bus, or change its baud without resetting an initialized bus.
+ * @param bus I2C bus index (0 or 1).
+ * @param baudrate Requested frequency in Hz.
+ * @returns Actual baud rate, or zero when invalid.
+ */
+uint32_t arch_i2c_init(unsigned bus, uint32_t baudrate);
+
+/**
+ * @brief Enable a GPIO edge interrupt on core zero.
+ * @param pin GPIO number.
+ * @param events Edge event mask.
+ * @returns True when enabled.
+ */
+bool arch_gpio_irq_open(unsigned pin, uint32_t events);
+
+/**
+ * @brief Disable a GPIO edge interrupt on core zero.
+ * @param pin GPIO number.
+ * @param events Edge event mask.
+ * @returns None.
+ */
+void arch_gpio_irq_close(unsigned pin, uint32_t events);
+
+/**
+ * @brief Signal a GPIO edge event from the privileged interrupt handler.
+ * @param pin GPIO number.
+ * @param events Edge event mask.
+ * @returns None.
+ */
+void kernel_gpio_irq_fired(unsigned pin, uint32_t events);
 
 /**
  * @brief Issue SVC and return the value written by the kernel.

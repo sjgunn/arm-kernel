@@ -14,7 +14,7 @@ static struct spi_inst
 spi_inst_t *spi0 = &buses[0];
 spi_inst_t *spi1 = &buses[1];
 
-static bool stopped, cs, reading_rtd, rtd_fault;
+static bool stopped, cs, reading_rtd, rtd_fault, bus_locked;
 static unsigned formats, writes, reads, sleeps, publishes;
 static uint32_t spi_baud;
 static uint8_t expected_config, fault_status;
@@ -124,20 +124,34 @@ enum shared_status shared_publish_result(const char *key, const void *value, siz
 
 void spi_set_format(spi_inst_t *spi, unsigned bits, unsigned cpol, unsigned cpha, unsigned order)
 {
-    assert(spi == spi0 && bits == 8 && cpol == SPI_CPOL_0 && cpha == SPI_CPHA_1 && order == SPI_MSB_FIRST);
+    assert(bus_locked && spi == spi0 && bits == 8 && cpol == SPI_CPOL_0 && cpha == SPI_CPHA_1 && order == SPI_MSB_FIRST);
     formats++;
 }
 
 uint32_t kernel_spi_init(unsigned bus, uint32_t baudrate)
 {
-    assert(bus == 0);
+    assert(bus_locked && bus == 0);
     spi_baud = baudrate;
     return baudrate == 1 ? 0 : baudrate;
 }
 
+bool kernel_bus_lock(enum kernel_bus bus, unsigned index)
+{
+    assert(bus == KERNEL_BUS_SPI && index == 0 && !bus_locked);
+    bus_locked = true;
+    return true;
+}
+
+bool kernel_bus_unlock(enum kernel_bus bus, unsigned index)
+{
+    assert(bus == KERNEL_BUS_SPI && index == 0 && bus_locked);
+    bus_locked = false;
+    return true;
+}
+
 int spi_write_read_blocking(spi_inst_t *spi, const uint8_t *src, uint8_t *dst, size_t len)
 {
-    assert(spi == spi0 && !cs);
+    assert(bus_locked && spi == spi0 && !cs);
     reads++;
     if (len == 1)
     {
@@ -158,7 +172,7 @@ int spi_write_read_blocking(spi_inst_t *spi, const uint8_t *src, uint8_t *dst, s
 
 int spi_write_blocking(spi_inst_t *spi, const uint8_t *src, size_t len)
 {
-    assert(spi == spi0 && !cs);
+    assert(bus_locked && spi == spi0 && !cs);
     writes++;
     if (len == 2)
     {
@@ -209,7 +223,7 @@ void process_printf(const char *format, ...)
 
 static void reset(void)
 {
-    stopped = cs = reading_rtd = rtd_fault = false;
+    stopped = cs = reading_rtd = rtd_fault = bus_locked = false;
     formats = writes = reads = sleeps = publishes = 0;
     spi_baud = 0;
     expected_config = 0x91;

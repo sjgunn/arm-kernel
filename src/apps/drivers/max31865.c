@@ -42,6 +42,7 @@ typedef enum
 struct max31865_config
 {
     spi_inst_t *spi;
+    unsigned bus;
     uint32_t cs_pin;
     WIREMODE wire_mode;
     FILTERMODE filter_mode;
@@ -115,6 +116,11 @@ static bool parse_resistance(const char *text, float *value)
 
 static uint8_t read_register(struct max31865_config *config, uint8_t register_address)
 {
+    if (!kernel_bus_lock(KERNEL_BUS_SPI, config->bus))
+    {
+        return 0;
+    }
+
     spi_set_format(config->spi, 8, SPI_CPOL_0, SPI_CPHA_1, SPI_MSB_FIRST);
 
     const uint8_t tx[2] = {(register_address & 0x7F), 0xFF};
@@ -123,6 +129,7 @@ static uint8_t read_register(struct max31865_config *config, uint8_t register_ad
     gpio_put(config->cs_pin, 0);
     spi_write_read_blocking(config->spi, tx, rx, 2);
     gpio_put(config->cs_pin, 1);
+    kernel_bus_unlock(KERNEL_BUS_SPI, config->bus);
 
     return rx[1];
 }
@@ -130,6 +137,11 @@ static uint8_t read_register(struct max31865_config *config, uint8_t register_ad
 static void read_registers(struct max31865_config *config, uint8_t start_register, uint8_t *buffer, size_t len)
 {
     if (len == 0)
+    {
+        return;
+    }
+
+    if (!kernel_bus_lock(KERNEL_BUS_SPI, config->bus))
     {
         return;
     }
@@ -148,10 +160,16 @@ static void read_registers(struct max31865_config *config, uint8_t start_registe
     }
 
     gpio_put(config->cs_pin, 1);
+    kernel_bus_unlock(KERNEL_BUS_SPI, config->bus);
 }
 
 static void write_register(struct max31865_config *config, uint8_t reg, uint8_t value)
 {
+    if (!kernel_bus_lock(KERNEL_BUS_SPI, config->bus))
+    {
+        return;
+    }
+
     spi_set_format(config->spi, 8, SPI_CPOL_0, SPI_CPHA_1, SPI_MSB_FIRST);
 
     const uint8_t tx[2] = {((reg & 0x7F) | WRITE_MASK), value};
@@ -159,6 +177,7 @@ static void write_register(struct max31865_config *config, uint8_t reg, uint8_t 
     gpio_put(config->cs_pin, 0);
     spi_write_blocking(config->spi, tx, 2);
     gpio_put(config->cs_pin, 1);
+    kernel_bus_unlock(KERNEL_BUS_SPI, config->bus);
 }
 
 static float resistance_to_temperature(const float nominal, float resistance)
@@ -212,189 +231,132 @@ static int main(int argc, char **argv)
     uint32_t miso_pin = 99;
     uint32_t sclk_pin = 99;
     uint32_t cs_pin = 99;
-    FILTERMODE filter = FILTERMODE_50HZ;
-    WIREMODE wire = WIREMODE_THREE_WIRE;
+    uint32_t filter = 50;
+    uint32_t wire = 3;
     float reference = 430.0f;
     float nominal = 100.0f;
     uint32_t baudrate = 1000000;
-    bool invalid = false;
     bool invalid_baud = false;
-    const char *key = NULL;
+    const char *key = "max31865";
 
     for (int i = 1; i < argc; ++i)
     {
-        if (strcmp(argv[i], "--spi") == 0 && i + 1 < argc)
+        if (i + 1 < argc && strcmp(argv[i], "--spi") == 0)
         {
-            process_parse_int(argv[i + 1], &spi);
-            i++;
+            process_parse_int(argv[++i], &spi);
             continue;
         }
 
-        else if (strcmp(argv[i], "--cs") == 0 && i + 1 < argc)
+        else if (i + 1 < argc && strcmp(argv[i], "--cs") == 0)
         {
-            process_parse_int(argv[i + 1], &cs_pin);
-            i++;
+            process_parse_int(argv[++i], &cs_pin);
             continue;
         }
 
-        else if (strcmp(argv[i], "--mosi") == 0 && i + 1 < argc)
+        else if (i + 1 < argc && strcmp(argv[i], "--mosi") == 0)
         {
-            process_parse_int(argv[i + 1], &mosi_pin);
-            i++;
+            process_parse_int(argv[++i], &mosi_pin);
             continue;
         }
 
-        else if (strcmp(argv[i], "--miso") == 0 && i + 1 < argc)
+        else if (i + 1 < argc && strcmp(argv[i], "--miso") == 0)
         {
-            process_parse_int(argv[i + 1], &miso_pin);
-            i++;
+            process_parse_int(argv[++i], &miso_pin);
             continue;
         }
 
-        else if (strcmp(argv[i], "--sclk") == 0 && i + 1 < argc)
+        else if (i + 1 < argc && strcmp(argv[i], "--sclk") == 0)
         {
-            process_parse_int(argv[i + 1], &sclk_pin);
-            i++;
+            process_parse_int(argv[++i], &sclk_pin);
             continue;
         }
 
-        else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc)
+        else if (i + 1 < argc && strcmp(argv[i], "--key") == 0)
         {
-            key = argv[i + 1];
-            i++;
+            key = argv[++i];
             continue;
         }
 
         else if (strcmp(argv[i], "--baud") == 0)
         {
-            if (i + 1 >= argc || !process_parse_int(argv[i + 1], &baudrate))
+            if (i + 1 >= argc || !process_parse_int(argv[++i], &baudrate))
             {
                 invalid_baud = true;
             }
 
-            else
-            {
-                i++;
-            }
-
             continue;
         }
 
-        else if (strcmp(argv[i], "--filter") == 0)
+        else if (i + 1 < argc && strcmp(argv[i], "--filter") == 0)
         {
-            uint32_t value;
-            if (i + 1 >= argc || !process_parse_int(argv[i + 1], &value) || (value != 50 && value != 60))
-            {
-                invalid = true;
-            }
-
-            else
-            {
-                filter = value == 50 ? FILTERMODE_50HZ : FILTERMODE_60HZ;
-                i++;
-            }
-
+            process_parse_int(argv[++i], &filter);
             continue;
         }
 
-        else if (strcmp(argv[i], "--wire") == 0)
+        else if (i + 1 < argc && strcmp(argv[i], "--wire") == 0)
         {
-            uint32_t value;
-            if (i + 1 >= argc || !process_parse_int(argv[i + 1], &value) || (value != 3 && value != 4))
-            {
-                invalid = true;
-            }
-
-            else
-            {
-                wire = value == 3 ? WIREMODE_THREE_WIRE : WIREMODE_TWO_OR_FOUR_WIRE;
-                i++;
-            }
-
+            process_parse_int(argv[++i], &wire);
             continue;
         }
 
-        else if (strcmp(argv[i], "--reference") == 0)
+        else if (i + 1 < argc && strcmp(argv[i], "--reference") == 0)
         {
-            if (i + 1 >= argc || !parse_resistance(argv[i + 1], &reference))
-            {
-                invalid = true;
-            }
-
-            else
-            {
-                i++;
-            }
-
+            parse_resistance(argv[++i], &reference);
             continue;
         }
 
-        else if (strcmp(argv[i], "--nominal") == 0)
+        else if (i + 1 < argc && strcmp(argv[i], "--nominal") == 0)
         {
-            if (i + 1 >= argc || !parse_resistance(argv[i + 1], &nominal))
-            {
-                invalid = true;
-            }
-
-            else
-            {
-                i++;
-            }
-
+            parse_resistance(argv[++i], &nominal);
             continue;
         }
-
-        else if (strncmp(argv[i], "--", 2) == 0)
-        {
-            invalid = true;
-        }
-    }
-
-    if (invalid_baud || !baudrate)
-    {
-        process_message(SEVERITY_WARNING, "MAX31865: Invalid SPI baud rate");
-        return EXIT_FAILURE;
-    }
-
-    if (invalid)
-    {
-        process_message(SEVERITY_WARNING, "MAX31865: Invalid option value");
-        return EXIT_FAILURE;
     }
 
     if (spi != 0 && spi != 1)
     {
-        process_message(SEVERITY_WARNING, "MAX31865: Invalid or missing SPI bus");
+        process_message(SEVERITY_ERROR, "Invalid or missing SPI bus");
         return EXIT_FAILURE;
     }
 
     if (!spi_pin_valid(spi, mosi_pin, 3))
     {
-        process_message(SEVERITY_WARNING, "MAX31865: Invalid TX/MOSI pin for SPI%lu", (unsigned long)spi);
+        process_message(SEVERITY_ERROR, "Invalid TX/MOSI pin for SPI%lu", (unsigned long)spi);
         return EXIT_FAILURE;
     }
 
     if (!spi_pin_valid(spi, miso_pin, 0))
     {
-        process_message(SEVERITY_WARNING, "MAX31865: Invalid RX/MISO pin for SPI%lu", (unsigned long)spi);
+        process_message(SEVERITY_ERROR, "Invalid RX/MISO pin for SPI%lu", (unsigned long)spi);
         return EXIT_FAILURE;
     }
 
     if (!spi_pin_valid(spi, sclk_pin, 2))
     {
-        process_message(SEVERITY_WARNING, "MAX31865: Invalid SCLK pin for SPI%lu", (unsigned long)spi);
+        process_message(SEVERITY_ERROR, "Invalid SCLK pin for SPI%lu", (unsigned long)spi);
         return EXIT_FAILURE;
     }
 
     if (cs_pin >= NUM_BANK0_GPIOS || cs_pin == mosi_pin || cs_pin == miso_pin || cs_pin == sclk_pin)
     {
-        process_message(SEVERITY_WARNING, "MAX31865: Invalid or missing CS pin");
+        process_message(SEVERITY_ERROR, "Invalid or missing CS pin");
         return EXIT_FAILURE;
     }
 
-    if (!key || !*key)
+    if (invalid_baud || !baudrate)
     {
-        process_message(SEVERITY_WARNING, "MAX31865: Missing shared key");
+        process_message(SEVERITY_ERROR, "Invalid SPI baud rate");
+        return EXIT_FAILURE;
+    }
+
+    if (filter != 50 && filter != 60)
+    {
+        process_message(SEVERITY_ERROR, "Invalid filter value");
+        return EXIT_FAILURE;
+    }
+
+    if (wire != 2 && wire != 3 && wire != 4)
+    {
+        process_message(SEVERITY_ERROR, "Invalid wire mode");
         return EXIT_FAILURE;
     }
 
@@ -414,14 +376,20 @@ static int main(int argc, char **argv)
         shared_register_result(fault_key, SHARED_TYPE_U16, 0) != SHARED_OK ||
         shared_register_result(resistance_key, SHARED_TYPE_F32, 0) != SHARED_OK)
     {
-        process_message(SEVERITY_CRITICAL, "MAX31865: [%s] Shared key registration failed", key);
+        process_message(SEVERITY_CRITICAL, "[%s] Shared key registration failed", key);
         return EXIT_FAILURE;
     }
 
+    if (!kernel_bus_lock(KERNEL_BUS_SPI, spi))
+    {
+        return process_cancelled() ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
     uint32_t actual_baudrate = kernel_spi_init(spi, baudrate);
+    kernel_bus_unlock(KERNEL_BUS_SPI, spi);
     if (!actual_baudrate)
     {
-        process_message(SEVERITY_WARNING, "MAX31865: [%s] SPI baud rate unavailable", key);
+        process_message(SEVERITY_WARNING, "[%s] SPI baud rate unavailable", key);
         return EXIT_FAILURE;
     }
 
@@ -432,14 +400,15 @@ static int main(int argc, char **argv)
     gpio_set_dir(cs_pin, GPIO_OUT);
     gpio_put(cs_pin, 1);
 
-    process_message(SEVERITY_NORMAL, "MAX31865: [%s] MOSI pin = %lu, MISO pin = %lu, SCLK pin = %lu, CS pin = %lu, Baud = %lu",
+    process_message(SEVERITY_NORMAL, "[%s] MOSI pin = %lu, MISO pin = %lu, SCLK pin = %lu, CS pin = %lu, Baud = %lu",
                     key, (unsigned long)mosi_pin, (unsigned long)miso_pin, (unsigned long)sclk_pin, (unsigned long)cs_pin, (unsigned long)actual_baudrate);
 
     struct max31865_config sensor;
     sensor.spi = spi == 0 ? spi0 : spi1;
+    sensor.bus = spi;
     sensor.cs_pin = cs_pin;
-    sensor.wire_mode = wire;
-    sensor.filter_mode = filter;
+    sensor.wire_mode = wire == 3 ? WIREMODE_THREE_WIRE : WIREMODE_TWO_OR_FOUR_WIRE;
+    sensor.filter_mode = filter == 50 ? FILTERMODE_50HZ : FILTERMODE_60HZ;
     sensor.reference_resistor = reference;
     sensor.nominal_resistor = nominal;
 
@@ -470,16 +439,26 @@ static int main(int argc, char **argv)
 
         uint8_t rtd_bytes[2] = {0, 0};
         read_registers(&sensor, REGISTER_RTD_MSB, rtd_bytes, 2);
+        if (process_cancelled())
+        {
+            break;
+        }
+
         const uint16_t raw = (uint16_t)(((uint16_t)(rtd_bytes[0]) << 8) | rtd_bytes[1]);
 
         const uint16_t rtd = (uint16_t)(raw >> 1);
         const uint16_t fault = read_register(&sensor, REGISTER_FAULT_STATUS);
+        if (process_cancelled())
+        {
+            break;
+        }
+
         bool faulted = (raw & RTD_FAULT) || fault;
         const float resistance = faulted ? NAN : (float)rtd * sensor.reference_resistor / 32768.0f;
         const float temperature = faulted ? NAN : resistance_to_temperature(sensor.nominal_resistor, resistance);
         if (faulted && !fault_reported)
         {
-            process_message(SEVERITY_WARNING, "MAX31865: [%s] RTD fault: status=0x%02x, flag=%u", key, (unsigned)fault, (unsigned)(raw & RTD_FAULT));
+            process_message(SEVERITY_ERROR, "[%s] RTD fault: status=0x%02x, flag=%u", key, (unsigned)fault, (unsigned)(raw & RTD_FAULT));
         }
 
         fault_reported = faulted;
@@ -487,31 +466,31 @@ static int main(int argc, char **argv)
         bool published = true;
         if (shared_publish_result(key, &temperature, sizeof temperature) != SHARED_OK)
         {
-            process_message(SEVERITY_CRITICAL, "MAX31865: [%s] Failed to publish result", key);
+            process_message(SEVERITY_ERROR, "[%s] Failed to publish result", key);
             published = false;
         }
 
         if (shared_publish_result(rtd_key, &rtd, sizeof rtd) != SHARED_OK)
         {
-            process_message(SEVERITY_CRITICAL, "MAX31865: [%s] Failed to publish result for key %s", key, rtd_key);
+            process_message(SEVERITY_ERROR, "[%s] Failed to publish result for key %s", key, rtd_key);
             published = false;
         }
 
         if (shared_publish_result(fault_key, &fault, sizeof fault) != SHARED_OK)
         {
-            process_message(SEVERITY_CRITICAL, "MAX31865: [%s] Failed to publish result for key %s", key, fault_key);
+            process_message(SEVERITY_ERROR, "[%s] Failed to publish result for key %s", key, fault_key);
             published = false;
         }
 
         if (shared_publish_result(resistance_key, &resistance, sizeof resistance) != SHARED_OK)
         {
-            process_message(SEVERITY_CRITICAL, "MAX31865: [%s] Failed to publish result for key %s", key, resistance_key);
+            process_message(SEVERITY_ERROR, "[%s] Failed to publish result for key %s", key, resistance_key);
             published = false;
         }
 
         if (published && !faulted)
         {
-            process_printf("MAX31865: '%s' = %.2f, '%s' = %u, '%s' = %u, '%s' = %.2f\n", key, (double)temperature, rtd_key, rtd, fault_key, fault, resistance_key, (double)resistance);
+            process_printf("'%s' = %.2f, '%s' = %u, '%s' = %u, '%s' = %.2f\n", key, (double)temperature, rtd_key, rtd, fault_key, fault, resistance_key, (double)resistance);
         }
     }
 
@@ -527,10 +506,10 @@ const struct process app_max31865 = {
              "    --miso <pin>\n"
              "    --sclk <pin>\n"
              "    --cs <pin>\n"
-             "    --key <key>\n"
+             "    [--key <key> default 'max31865']\n"
              "    [--baud <hz> (default 1000000)]\n"
              "    [--filter <50|60> (default 50)]\n"
-             "    [--wire <3|4> (default 3)]\n"
+             "    [--wire <2|3|4> (default 3)]\n"
              "    [--reference <ohms> (default 430)]\n"
              "    [--nominal <ohms> (default 100)]\n",
     .entry = main,

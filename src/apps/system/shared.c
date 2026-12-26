@@ -28,9 +28,9 @@ static uint64_t little_endian(const uint8_t *value, size_t length)
 
 static void format_value(const struct shared_memory_value *entry, char *out, size_t size)
 {
-    if (!entry->count)
+    if (!entry->len && shared_type_size((enum shared_type)entry->type))
     {
-        snprintf(out, size, "<unpublished>");
+        snprintf(out, size, "0");
         return;
     }
 
@@ -38,7 +38,7 @@ static void format_value(const struct shared_memory_value *entry, char *out, siz
     switch (entry->type)
     {
     case SHARED_TYPE_BOOL:
-        snprintf(out, size, "%s", entry->value[0] ? "true" : "false");
+        snprintf(out, size, "%s", (entry->value[0] != 0) ? "true" : "false");
         break;
 
     case SHARED_TYPE_I8:

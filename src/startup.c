@@ -6,7 +6,7 @@
 #include "kernel.h"
 #include "process.h"
 
-#define STARTUP_MAGIC 0x53545551u                                                                       // Startup flash format identifier for 200-character commands.
+#define STARTUP_MAGIC 0x53545552u                                                                       // Startup flash format identifier with restart policy.
 #define STARTUP_OLD_MAGIC 0x53545550u                                                                   // Earlier format is ignored without a warning.
 #define STARTUP_PADDING (STARTUP_IMAGE_BYTES - 12 - STARTUP_MAX_ENTRIES * sizeof(struct startup_entry)) // Padding to whole flash pages.
 
@@ -30,7 +30,7 @@ struct startup_image
     uint8_t padding[STARTUP_PADDING];                  // Padding to a whole flash page.
 };
 
-_Static_assert(sizeof(struct startup_entry) == STARTUP_COMMAND_SIZE + 2, "startup entries must be packed");
+_Static_assert(sizeof(struct startup_entry) == STARTUP_COMMAND_SIZE + 3, "startup entries must be packed");
 _Static_assert(sizeof(struct startup_image) == STARTUP_IMAGE_BYTES, "startup image must fill whole flash pages");
 _Static_assert(STARTUP_IMAGE_BYTES % 256 == 0, "startup image must be page aligned");
 _Static_assert(STARTUP_IMAGE_BYTES <= 4096, "startup image must fit in one flash sector");
@@ -39,6 +39,21 @@ static struct startup_image config;  // Validated configuration cached in RAM.
 static struct startup_image pending; // Candidate image written to flash on the next save.
 static bool loaded;                  // Whether the flash configuration was loaded.
 static bool ran;                     // Whether startup commands ran this boot.
+static const uint32_t restart_delays[STARTUP_RESTART_LIMIT] = {0, 50, 200, 500, 1000}; // Backoff for consecutive crashes.
+
+/**
+ * @brief Runtime-only process tracking for a persisted startup entry.
+ */
+struct startup_runtime
+{
+    uint32_t pid; // Current process owner ID.
+    uint32_t retry_at; // Scheduler tick at which a restart is due.
+    uint8_t crashes; // Consecutive crashes that triggered restart attempts.
+    bool retrying; // Whether a restart is pending.
+    bool stopping; // Whether a crashed process owner is being terminated.
+};
+
+static struct startup_runtime runtime[STARTUP_MAX_ENTRIES]; // Runtime restart state, not persisted.
 
 #ifdef PICO_ON_DEVICE
 /**
@@ -143,7 +158,8 @@ static bool startup_valid(const struct startup_image *image)
     for (unsigned i = 0; i < STARTUP_MAX_ENTRIES; i++)
     {
         const struct startup_entry *entry = &image->entries[i];
-        if (entry->used > 1 || entry->enabled > 1 || (!entry->used && entry->enabled))
+        if (entry->used > 1 || entry->enabled > 1 || entry->restart > 1 ||
+            (!entry->used && (entry->enabled || entry->restart)))
         {
             return false;
         }
@@ -246,6 +262,7 @@ bool startup_init(void)
     }
 
     memset(&config, 0, sizeof config);
+    memset(runtime, 0, sizeof runtime);
     config.magic = STARTUP_MAGIC;
     const struct startup_image *image = startup_flash_image();
     if (startup_valid(image))
@@ -304,12 +321,26 @@ unsigned startup_count(void)
  */
 enum startup_status startup_add(int argc, char **argv, unsigned *index)
 {
+    return startup_add_with_restart(argc, argv, false, index);
+}
+
+/**
+ * @brief Add an enabled command with an explicit restart policy.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @param restart Whether crashes should restart the command.
+ * @param index Destination for the assigned index.
+ * @returns Status code describing the result.
+ */
+enum startup_status startup_add_with_restart(int argc, char **argv, bool restart, unsigned *index)
+{
     if (!startup_init())
     {
         return STARTUP_DENIED;
     }
 
-    if (argc < 1 || argc > CONSOLE_MAX_ARGS || !argv || !index || !argv[0] || !process_known(argv[0]) || strcmp(argv[0], "startup") == 0)
+    if (argc < 1 || argc > CONSOLE_MAX_ARGS || !argv || !index || !argv[0] || !process_known(argv[0]) ||
+        strcmp(argv[0], "startup") == 0 || (restart && process_shell(argv[0])))
     {
         return STARTUP_INVALID;
     }
@@ -363,11 +394,13 @@ enum startup_status startup_add(int argc, char **argv, unsigned *index)
     struct startup_entry *entry = &pending.entries[free]; // Function executed when the process or thread starts.
     entry->used = 1;
     entry->enabled = 1;
+    entry->restart = restart;
     memcpy(entry->command, command, used + 1);
     enum startup_status status = startup_save(); // Status.
     if (status == STARTUP_OK)
     {
         *index = free;
+        memset(&runtime[free], 0, sizeof runtime[free]);
     }
 
     return status;
@@ -390,7 +423,13 @@ enum startup_status startup_delete(unsigned index)
 
     memcpy(&pending, &config, sizeof pending);
     memset(&pending.entries[index], 0, sizeof pending.entries[index]);
-    return startup_save();
+    enum startup_status status = startup_save();
+    if (status == STARTUP_OK)
+    {
+        memset(&runtime[index], 0, sizeof runtime[index]);
+    }
+
+    return status;
 }
 
 /**
@@ -415,7 +454,102 @@ enum startup_status startup_enable(unsigned index, bool enabled)
 
     memcpy(&pending, &config, sizeof pending);
     pending.entries[index].enabled = enabled;
-    return startup_save();
+    enum startup_status status = startup_save();
+    if (status == STARTUP_OK)
+    {
+        runtime[index].retrying = false;
+        runtime[index].stopping = false;
+        runtime[index].crashes = 0;
+    }
+
+    return status;
+}
+
+/**
+ * @brief Change the crash-restart policy for a startup entry.
+ * @param index Zero-based index.
+ * @param restart Whether crashes should restart the command.
+ * @returns Status code describing the result.
+ */
+enum startup_status startup_set_restart(unsigned index, bool restart)
+{
+    if (!startup_init())
+    {
+        return STARTUP_DENIED;
+    }
+
+    if (index >= STARTUP_MAX_ENTRIES || !config.entries[index].used)
+    {
+        return STARTUP_NOT_FOUND;
+    }
+
+    if (config.entries[index].restart == restart)
+    {
+        return STARTUP_OK;
+    }
+
+    if (restart)
+    {
+        char command[STARTUP_COMMAND_SIZE];
+        memcpy(command, config.entries[index].command, sizeof command);
+        char *argv[CONSOLE_MAX_ARGS];
+        int argc = startup_split(command, argv);
+        if (argc <= 0 || process_shell(argv[0]))
+        {
+            return STARTUP_INVALID;
+        }
+    }
+
+    memcpy(&pending, &config, sizeof pending);
+    pending.entries[index].restart = restart;
+    enum startup_status status = startup_save();
+    if (status == STARTUP_OK)
+    {
+        runtime[index].retrying = false;
+        runtime[index].stopping = false;
+        runtime[index].crashes = 0;
+    }
+
+    return status;
+}
+
+/**
+ * @brief Launch one configured command, retaining its process ID for monitoring.
+ * @param index Startup entry index.
+ * @returns Process ID for background commands, or zero for shell commands and failures.
+ */
+static uint32_t startup_launch(unsigned index)
+{
+    const struct startup_entry *entry = &config.entries[index];
+    char command[STARTUP_COMMAND_SIZE];
+    memcpy(command, entry->command, sizeof command);
+    char *argv[CONSOLE_MAX_ARGS];
+    int argc = startup_split(command, argv);
+    if (argc <= 0 || !process_known(argv[0]) || strcmp(argv[0], "startup") == 0)
+    {
+        kernel_message("startup", SEVERITY_WARNING, "Could not start %s: unknown command", entry->command);
+        return 0;
+    }
+
+    if (process_shell(argv[0]))
+    {
+        int result = 0;
+        kernel_message("startup", SEVERITY_NORMAL, "Started %s (console)", entry->command);
+        if (!process_invoke(argv[0], argc, argv, &result) || result)
+        {
+            kernel_message("startup", SEVERITY_WARNING, "Startup command failed: %s (console)", entry->command);
+        }
+
+        return 0;
+    }
+
+    uint32_t pid = process_launch(argv[0], argc, argv, false, true);
+    if (!pid)
+    {
+        kernel_message("startup", SEVERITY_WARNING, "Could not start %s", entry->command);
+    }
+
+    return pid;
 }
 
 /**
@@ -438,32 +572,78 @@ void startup_run(void)
             continue;
         }
 
-        char command[STARTUP_COMMAND_SIZE];
-        memcpy(command, entry->command, sizeof command);
-        char *argv[CONSOLE_MAX_ARGS];
-        int argc = startup_split(command, argv);
-        if (argc <= 0 || !process_known(argv[0]) || strcmp(argv[0], "startup") == 0)
+        runtime[i].pid = startup_launch(i);
+    }
+}
+
+/**
+ * @brief Monitor startup processes and launch due crash restarts.
+ * @returns None.
+ */
+void startup_poll(void)
+{
+    if (!ran)
+    {
+        return;
+    }
+
+    uint32_t now = kernel_ticks();
+    for (unsigned i = 0; i < STARTUP_MAX_ENTRIES; i++)
+    {
+        const struct startup_entry *entry = &config.entries[i];
+        struct startup_runtime *state = &runtime[i];
+        if (!entry->used || !entry->enabled || !entry->restart)
         {
-            kernel_message("startup", SEVERITY_WARNING, "Could not start %s: unknown command", entry->command);
             continue;
         }
 
-        if (process_shell(argv[0]))
+        if (state->pid)
         {
-            int result = 0;
-            kernel_message("startup", SEVERITY_NORMAL, "Started %s (console)", entry->command);
-            if (!process_invoke(argv[0], argc, argv, &result) || result)
+            enum process_exit_reason reason = kernel_process_exit_reason(state->pid);
+            if (reason == PROCESS_EXIT_CRASHED && process_exists(state->pid) && !state->stopping)
             {
-                kernel_message("startup", SEVERITY_WARNING, "Startup command failed: %s (console)", entry->command);
+                state->stopping = true;
+                process_kill(state->pid);
             }
+
+            if (process_exists(state->pid))
+            {
+                continue;
+            }
+
+            state->pid = 0;
+            state->stopping = false;
+            if (reason != PROCESS_EXIT_CRASHED)
+            {
+                state->retrying = false;
+                continue;
+            }
+
+            if (state->crashes >= STARTUP_RESTART_LIMIT)
+            {
+                state->retrying = false;
+                kernel_message("startup", SEVERITY_WARNING, "Restart limit reached: %s", entry->command);
+                continue;
+            }
+
+            uint32_t delay = restart_delays[state->crashes++];
+            state->retry_at = now + delay / KERNEL_TICK_MS;
+            state->retrying = true;
+            kernel_message("startup", SEVERITY_WARNING, "Restarting %s in %lu ms (attempt %u/%u)", entry->command,
+                           (unsigned long)delay, (unsigned)state->crashes, STARTUP_RESTART_LIMIT);
         }
 
-        else
+        if (state->retrying && (int32_t)(now - state->retry_at) >= 0)
         {
-            uint32_t id = process_launch(argv[0], argc, argv, false, true);
-            if (!id)
+            state->pid = startup_launch(i);
+            if (state->pid)
             {
-                kernel_message("startup", SEVERITY_WARNING, "Could not start %s", entry->command);
+                state->retrying = false;
+            }
+
+            else
+            {
+                state->retry_at = now + 100 / KERNEL_TICK_MS;
             }
         }
     }

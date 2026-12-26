@@ -789,6 +789,7 @@ void console_thread(void *arg)
 
         console_lock();
         turn(character);
+        startup_poll();
         console_unlock();
         kernel_console_drain();
 

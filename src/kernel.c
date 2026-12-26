@@ -35,6 +35,7 @@ _Static_assert(PROCESS_UNUSED == ARCH_PROCESS_UNUSED && PROCESS_EXITING == ARCH_
 _Static_assert(KERNEL_STACK_SIZE % 8 == 0, "stack size must be a multiple of 8");
 _Static_assert(KERNEL_ARENA_SIZE % 32 == 0 && KERNEL_ARENA_SIZE >= 256, "process arena must be at least 256 bytes and aligned to 32");
 _Static_assert(KERNEL_SHARED_SIZE % 32 == 0 && KERNEL_SHARED_SIZE >= 32, "shared memory must be at least 32 bytes and aligned to 32");
+_Static_assert(SHARED_VIEW_HEADER_SIZE + 7 <= SHARED_VALUE_HEADER_SIZE, "mapped shared views must fit within the dictionary pool");
 _Static_assert(SHARED_POOL_SIZE >= SHARED_VALUE_HEADER_SIZE + 1, "shared pool must hold at least one value");
 
 /**
@@ -64,7 +65,7 @@ static struct thread *create_process(const char *name, process_entry_t entry, vo
 static void process_exit_impl(void);
 static void kernel_message_text_impl(const char *category, enum severity severity, const char *message);
 static size_t console_queue(const char *text, size_t size);
-static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason);
+static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason, bool visible);
 static bool process_writable(const struct thread *t, uintptr_t address, size_t size);
 static bool process_readable(const struct thread *t, uintptr_t address, size_t size);
 static bool process_string(const struct thread *t, const char *text, size_t limit, bool writable);
@@ -72,12 +73,22 @@ static struct thread *process_owner(const struct thread *t);
 static bool heap_free_block(struct thread *owner, void *memory);
 static struct thread *self(void);
 static unsigned syscall_semaphore_wait(struct kernel_semaphore *s, bool cancelable);
+static void record_process_exit(uint32_t id, enum process_exit_reason reason);
 
 static struct thread threads[KERNEL_MAX_PROCESSES]; // Scheduler slots for process and nested-thread contexts.
-static uint8_t shared_memory[KERNEL_SHARED_SIZE] __attribute__((aligned(32)));
+static struct
+{
+    uint32_t id; // Process owner ID.
+    enum process_exit_reason reason; // First recorded outcome.
+} process_exits[64];
+static unsigned process_exit_next;
+static uint32_t foreground_process_id; // Foreground process owner for fault output routing.
+static uint8_t shared_memory[KERNEL_SHARED_SIZE + SHARED_CACHE_REGION_SIZE] __attribute__((aligned(32)));
 static uint8_t shared_pool[SHARED_POOL_SIZE] __attribute__((aligned(4)));
 static size_t shared_pool_used;      // Bytes currently used by the packed shared pool.
 static uint32_t shared_pool_count;   // Number of registered shared values.
+static uint32_t shared_cache_offsets[256]; // Stable mapped cache offsets indexed by dictionary index.
+static size_t shared_cache_used; // Bytes currently used by the mapped shared view cache.
 static uint8_t console_output[8192]; // Kernel queue for unprivileged console output.
 static size_t console_head;          // Next queued console byte to drain.
 static size_t console_tail;          // Next queued console byte to write.
@@ -94,12 +105,22 @@ struct kernel_alarm
     struct kernel_semaphore signal; // Semaphore used to wake waiters.
 };
 
-static struct kernel_alarm alarms[KERNEL_ALARMS]; // Process-owned repeating hardware alarm descriptors.
-static uint32_t last_alarm_id;                    // Last generated alarm token.
-static uint32_t pio_owner[KERNEL_MAX_PIO];        // Owning process IDs, indexed by PIO handle minus one.
-static struct thread idle[KERNEL_CORES];          // Whether this entry is a kernel idle thread.
+static struct kernel_alarm alarms[KERNEL_ALARMS];                    // Process-owned repeating hardware alarm descriptors.
+static uint32_t last_alarm_id;                                       // Last generated alarm token.
+static uint32_t pio_owner[KERNEL_MAX_PIO];                           // Owning process IDs, indexed by PIO handle minus one.
+static uint32_t gpio_irq_owner[KERNEL_MAX_GPIO_IRQ];                 // Owning process IDs for GPIO edge interrupts.
+static uint32_t gpio_irq_events[KERNEL_MAX_GPIO_IRQ];                // Enabled edge masks for GPIO interrupts.
+static struct kernel_semaphore gpio_irq_signal[KERNEL_MAX_GPIO_IRQ]; // Coalesced GPIO event signals.
+static struct thread idle[KERNEL_CORES];                             // Whether this entry is a kernel idle thread.
 static uint8_t idle_stack[KERNEL_CORES][IDLE_STACK_SIZE] __attribute__((aligned(8)));
 static unsigned last_slot = KERNEL_MAX_PROCESSES - 1;           // Round-robin cursor shared by both cores.
+static struct
+{
+    struct thread *thread; // Thread queued by an IRQ event.
+    uint32_t id; // Thread generation to reject stale queue entries.
+} irq_queue[KERNEL_MAX_PROCESSES]; // FIFO of IRQ-woken threads.
+static unsigned irq_queue_count; // Number of queued IRQ-woken threads.
+static bool normal_due[KERNEL_CORES]; // Whether a core owes a normal turn after an IRQ turn.
 static uint32_t ticks;                                          // the kernel's clock: core 0's timer interrupts so far
 static uint64_t uptime_ticks;                                   // does not wrap with ticks; for thread ages
 static uint32_t last_id;                                        // the id given to the most recently created thread
@@ -135,6 +156,7 @@ struct heap_block
 };
 
 static struct kernel_mutex heap_mutex;                        // one thread at a time in malloc() and free()
+static struct kernel_mutex bus_mutex[3][KERNEL_PWM_SLICES];  // Per-controller I2C/SPI and per-slice PWM transaction locks.
 static struct heap_block heap_blocks[KERNEL_MAX_HEAP_BLOCKS]; // Kernel-owned heap block descriptors.
 static uint32_t heap_used;                                    // Currently charged heap and stack bytes.
 static uint32_t heap_peak;                                    // Peak charged heap and stack bytes.
@@ -200,11 +222,125 @@ static void sample_kernel_stack(unsigned core)
 static void ready(struct thread *t, uint32_t now)
 {
     t->state = PROCESS_READY;
+    t->wait_timed = false;
     if (!t->ready_waiting)
     {
         t->ready_waiting = true;
         t->ready_since = now;
     }
+}
+
+/**
+ * @brief Remove an IRQ queue entry while preserving FIFO order.
+ * @param index Queue index to remove.
+ * @returns None.
+ */
+static void irq_queue_remove(unsigned index)
+{
+    if (index >= irq_queue_count)
+    {
+        return;
+    }
+
+    for (unsigned i = index + 1; i < irq_queue_count; i++)
+    {
+        irq_queue[i - 1] = irq_queue[i];
+    }
+
+    irq_queue_count--;
+}
+
+/**
+ * @brief Queue a ready thread behind earlier IRQ-woken threads.
+ * @param t Thread to queue.
+ * @returns None.
+ */
+static void irq_queue_push(struct thread *t)
+{
+    if (!t || t->irq_queued || t->state != PROCESS_READY)
+    {
+        return;
+    }
+
+    for (unsigned i = 0; i < irq_queue_count;)
+    {
+        struct thread *queued = irq_queue[i].thread;
+        if (queued->id != irq_queue[i].id || queued->state != PROCESS_READY)
+        {
+            if (queued->id == irq_queue[i].id)
+            {
+                queued->irq_queued = false;
+            }
+
+            irq_queue_remove(i);
+        }
+
+        else
+        {
+            i++;
+        }
+    }
+
+    if (irq_queue_count < KERNEL_MAX_PROCESSES)
+    {
+        irq_queue[irq_queue_count].thread = t;
+        irq_queue[irq_queue_count].id = t->id;
+        irq_queue_count++;
+        t->irq_queued = true;
+    }
+}
+
+/**
+ * @brief Take the oldest IRQ-woken thread that is available to a core.
+ * @returns Available IRQ thread, or NULL when none is ready.
+ */
+static struct thread *irq_queue_pop(void)
+{
+    for (unsigned i = 0; i < irq_queue_count;)
+    {
+        struct thread *t = irq_queue[i].thread;
+        if (t->id != irq_queue[i].id || t->state != PROCESS_READY)
+        {
+            if (t->id == irq_queue[i].id)
+            {
+                t->irq_queued = false;
+            }
+
+            irq_queue_remove(i);
+            continue;
+        }
+
+        if (t->on_core)
+        {
+            i++;
+            continue;
+        }
+
+        t->irq_queued = false;
+        irq_queue_remove(i);
+        return t;
+    }
+
+    return NULL;
+}
+
+/**
+ * @brief Select the next normal ready thread without bypassing the IRQ FIFO.
+ * @returns Normal ready thread, or NULL when none is available.
+ */
+static struct thread *normal_ready(void)
+{
+    for (unsigned i = 1; i <= KERNEL_MAX_PROCESSES; i++)
+    {
+        unsigned slot = (last_slot + i) % KERNEL_MAX_PROCESSES;
+        if (threads[slot].state == PROCESS_READY && !threads[slot].on_core && !threads[slot].irq_queued)
+        {
+            last_slot = slot;
+            return &threads[slot];
+        }
+    }
+
+    return NULL;
 }
 
 /**
@@ -242,6 +378,29 @@ static bool wake_waiters(const void *object)
             }
 
             ready(t, now);
+            woke = true;
+        }
+    }
+
+    return woke;
+}
+
+/**
+ * @brief Wake waiters and queue them behind earlier IRQ-woken threads.
+ * @param object Synchronization object whose waiters should wake.
+ * @returns True when at least one waiter was woken.
+ */
+static bool wake_waiters_irq(const void *object)
+{
+    bool woke = false;
+    uint32_t now = arch_micros();
+    for (unsigned slot = 0; slot < KERNEL_MAX_PROCESSES; slot++)
+    {
+        struct thread *t = &threads[slot];
+        if (t->state == PROCESS_BLOCKED && t->waiting_for == object)
+        {
+            ready(t, now);
+            irq_queue_push(t);
             woke = true;
         }
     }
@@ -301,6 +460,18 @@ static bool release_process_mutexes(struct thread *t)
     bool woke = false;
     if (t && t->process_owner)
     {
+        for (unsigned i = 0; i < KERNEL_MAX_GPIO_IRQ; i++)
+        {
+            if (gpio_irq_owner[i] == t->process_id)
+            {
+                arch_gpio_irq_close(i, gpio_irq_events[i]);
+                gpio_irq_owner[i] = 0;
+                gpio_irq_events[i] = 0;
+                gpio_irq_signal[i].count = 0;
+                woke |= wake_waiters(&gpio_irq_signal[i]);
+            }
+        }
+
         for (unsigned i = 0; i < KERNEL_MAX_PIO; i++)
         {
             if (pio_owner[i] == t->process_id)
@@ -431,6 +602,130 @@ static bool kernel_pio_close_impl(uint32_t handle)
 
     arch_unlock(lock);
     return closed;
+}
+
+/**
+ * @brief Claim a GPIO edge interrupt for the calling process.
+ * @param pin GPIO number.
+ * @param events Edge event mask.
+ * @returns One-based handle, or zero when invalid or already owned.
+ */
+static uint32_t kernel_gpio_irq_open_impl(unsigned pin, uint32_t events)
+{
+    struct thread *caller = self();
+    if (!caller || !caller->process_id || pin >= KERNEL_MAX_GPIO_IRQ || !events ||
+        (events & ~(KERNEL_GPIO_IRQ_FALL | KERNEL_GPIO_IRQ_RISE)))
+    {
+        return 0;
+    }
+
+    uint32_t lock = arch_lock();
+    if (gpio_irq_owner[pin] == caller->process_id && gpio_irq_events[pin] == events)
+    {
+        arch_unlock(lock);
+        return pin + 1;
+    }
+
+    if (gpio_irq_owner[pin] || !arch_gpio_irq_open(pin, events))
+    {
+        arch_unlock(lock);
+        return 0;
+    }
+
+    gpio_irq_owner[pin] = caller->process_id;
+    gpio_irq_events[pin] = events;
+    gpio_irq_signal[pin].count = 0;
+    arch_unlock(lock);
+    return pin + 1;
+}
+
+/**
+ * @brief Wait for a GPIO edge event or a scheduler timeout.
+ * @param handle Process-owned GPIO IRQ handle.
+ * @param timeout_ms Maximum wait in milliseconds.
+ * @returns Zero when blocked, one for an event, two for timeout/cancellation/invalid handle.
+ */
+static unsigned kernel_gpio_irq_wait_impl(uint32_t handle, uint32_t timeout_ms)
+{
+    struct thread *caller = self();
+    if (!caller || !caller->process_id || !handle || handle > KERNEL_MAX_GPIO_IRQ || timeout_ms > 60000)
+    {
+        return 2;
+    }
+
+    unsigned pin = handle - 1;
+    struct kernel_semaphore *signal = &gpio_irq_signal[pin];
+    uint32_t lock = arch_lock();
+    if (gpio_irq_owner[pin] != caller->process_id || caller->cancel_requested)
+    {
+        arch_unlock(lock);
+        return 2;
+    }
+
+    if (signal->count)
+    {
+        signal->count = 0;
+        caller->wait_expired = false;
+        arch_unlock(lock);
+        return 1;
+    }
+
+    if (caller->wait_expired && caller->waiting_for == signal)
+    {
+        caller->wait_expired = false;
+        arch_unlock(lock);
+        return 2;
+    }
+
+    if (!timeout_ms)
+    {
+        arch_unlock(lock);
+        return 2;
+    }
+
+    caller->waiting_for = signal;
+    caller->wake_tick = ticks + (timeout_ms + KERNEL_TICK_MS - 1) / KERNEL_TICK_MS;
+    caller->wait_timed = true;
+    caller->wait_expired = false;
+    caller->state = PROCESS_BLOCKED;
+    arch_unlock(lock);
+    arch_pend_switch();
+    return 0;
+}
+
+/**
+ * @brief Release a GPIO edge interrupt owned by the calling process.
+ * @param handle Process-owned GPIO IRQ handle.
+ * @returns True when released, false if invalid or not owned.
+ */
+static bool kernel_gpio_irq_close_impl(uint32_t handle)
+{
+    struct thread *caller = self();
+    if (!caller || !caller->process_id || !handle || handle > KERNEL_MAX_GPIO_IRQ)
+    {
+        return false;
+    }
+
+    unsigned pin = handle - 1;
+    uint32_t lock = arch_lock();
+    if (gpio_irq_owner[pin] != caller->process_id)
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    arch_gpio_irq_close(pin, gpio_irq_events[pin]);
+    gpio_irq_owner[pin] = 0;
+    gpio_irq_events[pin] = 0;
+    gpio_irq_signal[pin].count = 0;
+    bool woke = wake_waiters(&gpio_irq_signal[pin]);
+    arch_unlock(lock);
+    if (woke)
+    {
+        arch_wake_cores();
+    }
+
+    return true;
 }
 
 /**
@@ -613,7 +908,7 @@ static bool process_writable(const struct thread *t, uintptr_t address, size_t s
         return true;
     }
 
-    if (range_contains((uintptr_t)shared_memory, sizeof shared_memory, address, size))
+    if (range_contains((uintptr_t)shared_memory, KERNEL_SHARED_SIZE, address, size))
     {
         return true;
     }
@@ -636,7 +931,8 @@ static bool process_writable(const struct thread *t, uintptr_t address, size_t s
  */
 static bool process_readable(const struct thread *t, uintptr_t address, size_t size)
 {
-    return process_writable(t, address, size) || arch_flash_contains(address, size);
+    return process_writable(t, address, size) || arch_flash_contains(address, size) ||
+           range_contains((uintptr_t)shared_memory + KERNEL_SHARED_SIZE, SHARED_CACHE_REGION_SIZE, address, size);
 }
 
 /**
@@ -746,6 +1042,9 @@ static void init_thread(struct thread *t, const char *name, uint8_t *stack, size
     t->heap_operation = false;
     t->cancel_pending = false;
     t->cancel_requested = false;
+    t->wait_timed = false;
+    t->wait_expired = false;
+    t->irq_queued = false;
     t->privileged = false;
     t->arena_owned = false;
     t->arena = NULL;
@@ -839,6 +1138,7 @@ static void process_exit_impl(void)
     struct thread *t = self();
     if (t->process_owner)
     {
+        record_process_exit(t->process_id, t->cancel_requested ? PROCESS_EXIT_CANCELLED : PROCESS_EXIT_NORMAL);
         terminate_children(t->process_id);
     }
 
@@ -883,6 +1183,11 @@ static bool process_kill_impl(uint32_t id)
 
         if (t->heap_operation)
         {
+            if (t->process_owner)
+            {
+                record_process_exit(t->process_id, PROCESS_EXIT_KILLED);
+            }
+
             t->cancel_pending = true;
             arch_unlock(lock);
             return true;
@@ -890,6 +1195,7 @@ static bool process_kill_impl(uint32_t id)
 
         if (t->process_owner)
         {
+            record_process_exit(t->process_id, PROCESS_EXIT_KILLED);
             terminate_children(t->process_id);
         }
 
@@ -1307,6 +1613,110 @@ static void kernel_mutex_unlock_impl(struct kernel_mutex *m)
 }
 
 /**
+ * @brief Resolve a kernel-owned peripheral mutex.
+ * @param bus Peripheral family.
+ * @param index Controller or PWM slice index.
+ * @returns Mutex pointer, or NULL when invalid.
+ */
+static struct kernel_mutex *kernel_bus_mutex(enum kernel_bus bus, unsigned index)
+{
+    if ((bus == KERNEL_BUS_I2C || bus == KERNEL_BUS_SPI) && index < 2)
+    {
+        return &bus_mutex[bus][index];
+    }
+
+    if (bus == KERNEL_BUS_PWM && index < KERNEL_PWM_SLICES)
+    {
+        return &bus_mutex[bus][index];
+    }
+
+    return NULL;
+}
+
+/**
+ * @brief Acquire a peripheral mutex without holding the scheduler lock while blocked.
+ * @param bus Peripheral family.
+ * @param index Controller or PWM slice index.
+ * @returns Zero when blocked, one when acquired, two when invalid or canceled.
+ */
+static unsigned kernel_bus_lock_impl(enum kernel_bus bus, unsigned index)
+{
+    struct kernel_mutex *m = kernel_bus_mutex(bus, index);
+    struct thread *t = self();
+    if (!m || !t || t->cancel_requested)
+    {
+        return 2;
+    }
+
+    uint32_t lock = arch_lock();
+    if (m->owner == t)
+    {
+        arch_unlock(lock);
+        return 2;
+    }
+
+    if (!m->owner)
+    {
+        m->owner = t;
+        track_mutex(t, m);
+        arch_unlock(lock);
+        return 1;
+    }
+
+    t->waiting_for = m;
+    t->state = PROCESS_BLOCKED;
+    arch_unlock(lock);
+    arch_pend_switch();
+    return 0;
+}
+
+/**
+ * @brief Try to acquire a kernel-owned peripheral mutex.
+ * @param bus Peripheral family.
+ * @param index Controller or PWM slice index.
+ * @returns True when acquired, false when busy or invalid.
+ */
+static bool kernel_bus_try_lock_impl(enum kernel_bus bus, unsigned index)
+{
+    struct kernel_mutex *m = kernel_bus_mutex(bus, index);
+    return m && kernel_mutex_try_lock_impl(m);
+}
+
+/**
+ * @brief Release a kernel-owned peripheral mutex held by the calling thread.
+ * @param bus Peripheral family.
+ * @param index Controller or PWM slice index.
+ * @returns True when released, false if invalid or not owned.
+ */
+static bool kernel_bus_unlock_impl(enum kernel_bus bus, unsigned index)
+{
+    struct kernel_mutex *m = kernel_bus_mutex(bus, index);
+    struct thread *t = self();
+    if (!m || !t)
+    {
+        return false;
+    }
+
+    uint32_t lock = arch_lock();
+    if (m->owner != t)
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    m->owner = NULL;
+    untrack_mutex(t, m);
+    bool woke = wake_waiters(m);
+    arch_unlock(lock);
+    if (woke)
+    {
+        arch_wake_cores();
+    }
+
+    return true;
+}
+
+/**
  * @brief Implement semaphore wait in privileged kernel context.
  * @param s Semaphore to operate on.
  * @returns None.
@@ -1370,6 +1780,76 @@ static unsigned syscall_semaphore_wait(struct kernel_semaphore *s, bool cancelab
     arch_unlock(lock);
     arch_pend_switch();
     return 0;
+}
+
+/**
+ * @brief Record the first outcome for a process owner while holding the scheduler lock.
+ * @param id Process owner ID.
+ * @param reason Outcome to record.
+ * @returns None.
+ */
+static void record_process_exit(uint32_t id, enum process_exit_reason reason)
+{
+    if (!id || reason == PROCESS_EXIT_UNKNOWN)
+    {
+        return;
+    }
+
+    for (unsigned i = 0; i < sizeof process_exits / sizeof process_exits[0]; i++)
+    {
+        if (process_exits[i].id == id)
+        {
+            return;
+        }
+    }
+
+    process_exits[process_exit_next].id = id;
+    process_exits[process_exit_next].reason = reason;
+    process_exit_next = (process_exit_next + 1) % (sizeof process_exits / sizeof process_exits[0]);
+}
+
+/**
+ * @brief Look up a recorded process owner outcome.
+ * @param id Process owner ID.
+ * @returns Recorded outcome, or PROCESS_EXIT_UNKNOWN.
+ */
+static enum process_exit_reason process_exit_reason_impl(uint32_t id)
+{
+    uint32_t lock = arch_lock();
+    enum process_exit_reason reason = PROCESS_EXIT_UNKNOWN;
+    for (unsigned i = 0; i < sizeof process_exits / sizeof process_exits[0]; i++)
+    {
+        if (process_exits[i].id == id && id)
+        {
+            reason = process_exits[i].reason;
+            break;
+        }
+    }
+
+    arch_unlock(lock);
+    return reason;
+}
+
+/**
+ * @brief Record a nonzero app entry result as a crash.
+ * @param code App entry return code.
+ * @returns None.
+ */
+static void process_exit_code_impl(int code)
+{
+    if (!code)
+    {
+        return;
+    }
+
+    uint32_t lock = arch_lock();
+    struct thread *t = self();
+    if (t && t->process_owner)
+    {
+        record_process_exit(t->process_id, PROCESS_EXIT_CRASHED);
+    }
+
+    arch_unlock(lock);
 }
 
 /**
@@ -1799,7 +2279,7 @@ static void kernel_heap_info_impl(struct heap_info *info)
     arch_unlock(lock);
     info->dmesg_bytes = sizeof dmesg_ring_buffer;
     info->arena_size = KERNEL_ARENA_SIZE;
-    info->shared_size = sizeof shared_memory - KERNEL_SHARED_RESERVED_SIZE;
+    info->shared_size = KERNEL_SHARED_SIZE - KERNEL_SHARED_RESERVED_SIZE;
     info->size = KERNEL_MAX_PROCESSES * KERNEL_ARENA_SIZE;
 }
 
@@ -2065,7 +2545,7 @@ static uint32_t process_create_impl(const char *name, process_entry_t entry, voi
     uint32_t id;
     if (!arch_flash_contains((uintptr_t)entry, 1) ||
         (arg && !arch_flash_contains((uintptr_t)arg, 1) &&
-         !range_contains((uintptr_t)shared_memory, sizeof shared_memory, (uintptr_t)arg, 1)))
+         !range_contains((uintptr_t)shared_memory, KERNEL_SHARED_SIZE, (uintptr_t)arg, 1)))
     {
         return 0;
     }
@@ -2402,9 +2882,10 @@ static const char *fault_reason(const struct thread *t, uint32_t cfsr, uint32_t 
  * @param pc Faulting program counter.
  * @param kind Fault category.
  * @param reason Human-readable fault reason.
+ * @param visible Whether the faulting process owns the console.
  * @returns None.
  */
-static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason)
+static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason, bool visible)
 {
     char message[160]; // Message.
     if (kind)
@@ -2430,7 +2911,10 @@ static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, u
         message[length] = '\0';
     }
 
-    console_queue(message, length);
+    if (visible)
+    {
+        console_queue(message, length);
+    }
 }
 
 /**
@@ -2480,6 +2964,26 @@ static size_t shared_entry_size(const struct shared_memory_value *entry)
 static struct shared_memory_value *shared_entry_at(size_t offset)
 {
     return (struct shared_memory_value *)(shared_pool + offset);
+}
+
+/**
+ * @brief Return the mapped cache entry for a dictionary index.
+ * @param index Dictionary index.
+ * @returns Stable mapped shared view.
+ */
+static struct shared_view *shared_cache_at(uint32_t index)
+{
+    return (struct shared_view *)(shared_memory + KERNEL_SHARED_SIZE + shared_cache_offsets[index]);
+}
+
+/**
+ * @brief Round a cache payload to an aligned boundary.
+ * @param size Payload capacity.
+ * @returns Aligned cache payload size.
+ */
+static size_t shared_cache_size(size_t size)
+{
+    return SHARED_VIEW_HEADER_SIZE + ((size + 7) & ~(size_t)7);
 }
 
 /**
@@ -2566,7 +3070,8 @@ static enum shared_status shared_register_impl(const char *key, enum shared_type
     }
 
     size_t size = SHARED_VALUE_HEADER_SIZE + max_len; // Size in bytes.
-    if (size > sizeof shared_pool - shared_pool_used || shared_pool_count > UINT8_MAX)
+    size_t cache_size = shared_cache_size(max_len);
+    if (size > sizeof shared_pool - shared_pool_used || cache_size > SHARED_POOL_SIZE - shared_cache_used || shared_pool_count > UINT8_MAX)
     {
         arch_unlock(lock);
         return SHARED_FULL;
@@ -2574,6 +3079,12 @@ static enum shared_status shared_register_impl(const char *key, enum shared_type
 
     entry = shared_entry_at(shared_pool_used);
     memset(entry, 0, size);
+    struct shared_view *view = (struct shared_view *)(shared_memory + KERNEL_SHARED_SIZE + shared_cache_used);
+    memset(view, 0, cache_size);
+    view->type = type;
+    view->max_len = (uint32_t)max_len;
+    shared_cache_offsets[shared_pool_count] = (uint32_t)shared_cache_used;
+    shared_cache_used += cache_size;
     size_t length = strlen(key); // Number of bytes in the editable command line.
     memcpy(entry->key, key, length + 1);
     entry->type = (uint8_t)type;
@@ -2631,6 +3142,19 @@ static enum shared_status shared_publish_impl(const char *key, const void *value
         entry->count++;
     }
 
+    struct shared_view *view = shared_cache_at(entry->index);
+    uint32_t sequence = __atomic_load_n(&view->sequence, __ATOMIC_RELAXED);
+    __atomic_store_n(&view->sequence, sequence + 1, __ATOMIC_SEQ_CST);
+    if (len)
+    {
+        memcpy(view->value, value, len);
+    }
+
+    view->len = (uint32_t)len;
+    view->count = entry->count;
+    view->timestamp = entry->timestamp;
+    __atomic_store_n(&view->sequence, sequence + 2, __ATOMIC_RELEASE);
+
     arch_unlock(lock);
     return SHARED_OK; // Shared dictionary result: ok.
 }
@@ -2670,6 +3194,12 @@ static enum shared_status shared_copy(const struct shared_memory_value *entry, s
         memcpy(out->value, entry->value, entry->len);
     }
 
+    else if (shared_type_size((enum shared_type)entry->type) &&
+             capacity - SHARED_VALUE_HEADER_SIZE >= entry->max_len)
+    {
+        memcpy(out->value, entry->value, entry->max_len);
+    }
+
     return SHARED_OK; // Shared dictionary result: ok.
 }
 
@@ -2691,6 +3221,25 @@ static enum shared_status shared_read_impl(const char *key, struct shared_memory
     enum shared_status status = shared_copy(shared_find(key), out, capacity); // Status.
     arch_unlock(lock);
     return status;
+}
+
+/**
+ * @brief Resolve a registered key to its stable mapped shared view.
+ * @param key Shared value key.
+ * @returns Stable view pointer, or NULL when invalid or unregistered.
+ */
+static const struct shared_view *shared_lookup_impl(const char *key)
+{
+    if (!shared_key_valid(key))
+    {
+        return NULL;
+    }
+
+    uint32_t lock = arch_lock();
+    struct shared_memory_value *entry = shared_find(key);
+    const struct shared_view *view = entry ? shared_cache_at(entry->index) : NULL;
+    arch_unlock(lock);
+    return view;
 }
 
 /**
@@ -2804,7 +3353,7 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
             if (process_string(caller, args->name, KERNEL_PROCESS_NAME_SIZE, false) &&
                 arch_flash_contains((uintptr_t)args->entry, 1) &&
                 (!args->arg || arch_flash_contains((uintptr_t)args->arg, 1) ||
-                 range_contains((uintptr_t)shared_memory, sizeof shared_memory, (uintptr_t)args->arg, 1)))
+                 range_contains((uintptr_t)shared_memory, KERNEL_SHARED_SIZE, (uintptr_t)args->arg, 1)))
             {
                 return process_create_impl(args->name, args->entry, args->arg, args->stack_size, args->heap_size);
             }
@@ -2830,6 +3379,13 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
 
     case KERNEL_SYSCALL_EXISTS:
         return process_exists_impl(a);
+
+    case KERNEL_SYSCALL_PROCESS_EXIT_REASON:
+        return process_exit_reason_impl(a);
+
+    case KERNEL_SYSCALL_PROCESS_EXIT_CODE:
+        process_exit_code_impl((int)a);
+        break;
 
     case KERNEL_SYSCALL_CURRENT_ID:
         return process_current_id_impl();
@@ -2897,6 +3453,15 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
         }
 
         break;
+
+    case KERNEL_SYSCALL_BUS_LOCK:
+        return kernel_bus_lock_impl((enum kernel_bus)a, b);
+
+    case KERNEL_SYSCALL_BUS_TRY_LOCK:
+        return kernel_bus_try_lock_impl((enum kernel_bus)a, b);
+
+    case KERNEL_SYSCALL_BUS_UNLOCK:
+        return kernel_bus_unlock_impl((enum kernel_bus)a, b);
 
     case KERNEL_SYSCALL_SEMAPHORE_WAIT:
     case KERNEL_SYSCALL_SEMAPHORE_WAIT_CANCELABLE:
@@ -2998,7 +3563,7 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
 
         if (a)
         {
-            *(size_t *)a = sizeof shared_memory - KERNEL_SHARED_RESERVED_SIZE;
+            *(size_t *)a = KERNEL_SHARED_SIZE - KERNEL_SHARED_RESERVED_SIZE;
         }
 
         return (uintptr_t)(shared_memory + KERNEL_SHARED_RESERVED_SIZE);
@@ -3049,6 +3614,14 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
         }
 
         return SHARED_INVALID;
+
+    case KERNEL_SYSCALL_SHARED_LOOKUP:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false))
+        {
+            return (uintptr_t)shared_lookup_impl((const char *)a);
+        }
+
+        return 0;
 
     case KERNEL_SYSCALL_STORAGE_GET:
         return (uintptr_t)(process_owner(caller) ? process_owner(caller)->storage : NULL);
@@ -3119,6 +3692,18 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
     case KERNEL_SYSCALL_SPI_GET_BAUDRATE:
         return arch_spi_get_baudrate(a);
 
+    case KERNEL_SYSCALL_I2C_INIT:
+        return arch_i2c_init(a, b);
+
+    case KERNEL_SYSCALL_GPIO_IRQ_OPEN:
+        return kernel_gpio_irq_open_impl(a, b);
+
+    case KERNEL_SYSCALL_GPIO_IRQ_WAIT:
+        return kernel_gpio_irq_wait_impl(a, b);
+
+    case KERNEL_SYSCALL_GPIO_IRQ_CLOSE:
+        return kernel_gpio_irq_close_impl(a);
+
     default:
         kernel_message_text_impl("syscall", SEVERITY_WARNING, "unknown syscall");
         break;
@@ -3162,6 +3747,61 @@ uint32_t kernel_spi_get_baudrate(unsigned bus)
     return arch_privileged() ? arch_spi_get_baudrate(bus) : CALL(SPI_GET_BAUDRATE, bus, 0, 0);
 }
 
+uint32_t kernel_i2c_init(unsigned bus, uint32_t baudrate)
+{
+    return arch_privileged() ? arch_i2c_init(bus, baudrate) : CALL(I2C_INIT, bus, baudrate, 0);
+}
+
+uint32_t kernel_gpio_irq_open(unsigned pin, uint32_t events)
+{
+    return arch_privileged() ? kernel_gpio_irq_open_impl(pin, events) : CALL(GPIO_IRQ_OPEN, pin, events, 0);
+}
+
+bool kernel_gpio_irq_wait(uint32_t handle, uint32_t timeout_ms)
+{
+    for (;;)
+    {
+        uintptr_t result = arch_privileged() ? kernel_gpio_irq_wait_impl(handle, timeout_ms) : CALL(GPIO_IRQ_WAIT, handle, timeout_ms, 0);
+        if (result)
+        {
+            return result == 1;
+        }
+    }
+}
+
+bool kernel_gpio_irq_close(uint32_t handle)
+{
+    return arch_privileged() ? kernel_gpio_irq_close_impl(handle) : CALL(GPIO_IRQ_CLOSE, handle, 0, 0);
+}
+
+/**
+ * @brief Signal a GPIO edge event from the privileged interrupt handler.
+ * @param pin GPIO number.
+ * @param events Edge event mask.
+ * @returns None.
+ */
+void kernel_gpio_irq_fired(unsigned pin, uint32_t events)
+{
+    if (pin >= KERNEL_MAX_GPIO_IRQ)
+    {
+        return;
+    }
+
+    uint32_t lock = arch_lock();
+    bool woke = false;
+    if (gpio_irq_owner[pin] && (gpio_irq_events[pin] & events))
+    {
+        gpio_irq_signal[pin].count = 1;
+        woke = wake_waiters_irq(&gpio_irq_signal[pin]);
+    }
+
+    arch_unlock(lock);
+    if (woke)
+    {
+        arch_wake_cores();
+    }
+}
+
 /**
  * @brief Create a repeating hardware alarm owned by the calling process.
  * @param period_ms Repeating period in milliseconds.
@@ -3197,7 +3837,7 @@ int64_t kernel_alarm_fired(uint32_t token)
     {
         delay = -(int64_t)alarm->period_ms * 1000;
         alarm->signal.count = 1;
-        woke = wake_waiters(&alarm->signal);
+        woke = wake_waiters_irq(&alarm->signal);
     }
 
     arch_unlock(lock);
@@ -3292,6 +3932,37 @@ bool process_cancel_requested(uint32_t id)
 bool process_exists(uint32_t id)
 {
     return arch_privileged() ? process_exists_impl(id) : CALL(EXISTS, id, 0, 0);
+}
+
+/**
+ * @brief Set the foreground process owner for fault visibility (privileged callers only).
+ * @param id Foreground process owner ID, or zero when no process owns the console.
+ * @returns None.
+ */
+void kernel_set_foreground_process(uint32_t id)
+{
+    if (arch_privileged())
+    {
+        __atomic_store_n(&foreground_process_id, id, __ATOMIC_RELEASE);
+    }
+}
+
+enum process_exit_reason kernel_process_exit_reason(uint32_t id)
+{
+    return arch_privileged() ? process_exit_reason_impl(id) : (enum process_exit_reason)CALL(PROCESS_EXIT_REASON, id, 0, 0);
+}
+
+void kernel_process_exit_code(int code)
+{
+    if (arch_privileged())
+    {
+        process_exit_code_impl(code);
+    }
+
+    else
+    {
+        CALL(PROCESS_EXIT_CODE, (uintptr_t)code, 0, 0);
+    }
 }
 
 /**
@@ -3483,6 +4154,28 @@ void kernel_mutex_unlock(struct kernel_mutex *m)
     {
         CALL(MUTEX_UNLOCK, m, 0, 0);
     }
+}
+
+bool kernel_bus_lock(enum kernel_bus bus, unsigned index)
+{
+    for (;;)
+    {
+        uintptr_t result = arch_privileged() ? kernel_bus_lock_impl(bus, index) : CALL(BUS_LOCK, bus, index, 0);
+        if (result)
+        {
+            return result == 1;
+        }
+    }
+}
+
+bool kernel_bus_try_lock(enum kernel_bus bus, unsigned index)
+{
+    return arch_privileged() ? kernel_bus_try_lock_impl(bus, index) : CALL(BUS_TRY_LOCK, bus, index, 0);
+}
+
+bool kernel_bus_unlock(enum kernel_bus bus, unsigned index)
+{
+    return arch_privileged() ? kernel_bus_unlock_impl(bus, index) : CALL(BUS_UNLOCK, bus, index, 0);
 }
 
 /**
@@ -3834,11 +4527,17 @@ void kernel_tick(void)
         {
             struct thread *t = &threads[slot];
             // Signed difference, so this still works when the tick counter wraps
-            if (t->state == PROCESS_SLEEPING && (int32_t)(ticks - t->wake_tick) >= 0)
+            if ((t->state == PROCESS_SLEEPING || (t->state == PROCESS_BLOCKED && t->wait_timed)) &&
+                (int32_t)(ticks - t->wake_tick) >= 0)
             {
                 if (!woke)
                 {
                     now = arch_micros();
+                }
+
+                if (t->state == PROCESS_BLOCKED)
+                {
+                    t->wait_expired = true;
                 }
 
                 ready(t, now);
@@ -3871,6 +4570,7 @@ struct thread *kernel_pick_next(void)
     struct thread *next = &idle[core];            // Next.
     char overflow_name[KERNEL_PROCESS_NAME_SIZE]; // Overflow name.
     uint32_t overflow_id = 0;                     // Overflow id.
+    bool overflow_visible = false;                // Whether the faulting process owns the console.
     bool woke = false;                            // Woke.
 
     if (kernel_current[core] != NULL)
@@ -3896,20 +4596,45 @@ struct thread *kernel_pick_next(void)
         {
             copy_process_name(overflow_name, outgoing->name);
             overflow_id = outgoing->id;
+            overflow_visible = outgoing->process_id &&
+                               __atomic_load_n(&foreground_process_id, __ATOMIC_ACQUIRE) == outgoing->process_id;
+            if (outgoing->process_id)
+            {
+                record_process_exit(outgoing->process_id, PROCESS_EXIT_CRASHED);
+            }
+
             outgoing->state = PROCESS_UNUSED;
             outgoing->ready_waiting = false;
             woke = release_process_mutexes(outgoing);
         }
     }
 
-    for (unsigned i = 1; i <= KERNEL_MAX_PROCESSES; i++)
+    next = normal_due[core] ? normal_ready() : NULL;
+    if (next)
     {
-        unsigned slot = (last_slot + i) % KERNEL_MAX_PROCESSES;
-        if (threads[slot].state == PROCESS_READY && !threads[slot].on_core)
+        normal_due[core] = false;
+    }
+
+    else
+    {
+        next = irq_queue_pop();
+        if (next)
         {
-            last_slot = slot;
-            next = &threads[slot];
-            break;
+            normal_due[core] = true;
+        }
+
+        else
+        {
+            next = normal_ready();
+            if (next)
+            {
+                normal_due[core] = false;
+            }
+
+            else
+            {
+                next = &idle[core];
+            }
         }
     }
 
@@ -3933,7 +4658,7 @@ struct thread *kernel_pick_next(void)
     arch_unlock(lock);
     if (overflow_id)
     {
-        report_process_fault(overflow_name, overflow_id, 0, 0, 0, 0, "Stack Overflow");
+        report_process_fault(overflow_name, overflow_id, 0, 0, 0, 0, "Stack Overflow", overflow_visible);
         if (woke)
         {
             arch_wake_cores();
@@ -3965,8 +4690,14 @@ bool kernel_process_fault_details(uint32_t cfsr, uint32_t address, uint32_t pc, 
     copy_process_name(name_storage, t->name);
     uint32_t id = t->id;                                       // Unique identifier for this object or scheduler entry.
     const char *reason = fault_reason(t, cfsr, address, kind); // Reason.
+    bool visible = t->process_id && __atomic_load_n(&foreground_process_id, __ATOMIC_ACQUIRE) == t->process_id;
+    if (t->process_id)
+    {
+        record_process_exit(t->process_id, PROCESS_EXIT_CRASHED);
+    }
+
     arch_unlock(lock);
-    report_process_fault(name_storage, id, cfsr, address, pc, kind, reason);
+    report_process_fault(name_storage, id, cfsr, address, pc, kind, reason, visible);
 
     lock = arch_lock();
     t->state = PROCESS_UNUSED;
@@ -4067,6 +4798,11 @@ enum shared_status shared_read_result(const char *key, struct shared_memory_valu
     return arch_privileged() ? shared_read_impl(key, out, capacity) : CALL(SHARED_READ, key, out, capacity);
 }
 
+const struct shared_view *shared_lookup(const char *key)
+{
+    return (const struct shared_view *)(arch_privileged() ? (uintptr_t)shared_lookup_impl(key) : CALL(SHARED_LOOKUP, key, 0, 0));
+}
+
 /**
  * @brief Result codes for shared-value operations.
  */
@@ -4117,7 +4853,7 @@ void *kernel_shared_memory(size_t *size)
         return (void *)CALL(SHARED_MEMORY, size, 0, 0);
     }
 
-    *size = sizeof shared_memory - KERNEL_SHARED_RESERVED_SIZE;
+    *size = KERNEL_SHARED_SIZE - KERNEL_SHARED_RESERVED_SIZE;
     return shared_memory + KERNEL_SHARED_RESERVED_SIZE;
 }
 

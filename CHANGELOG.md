@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.03 (2026-12-26)
+
+### Scheduling and crash diagnostics
+
+- IRQ-woken threads now run ahead of ordinary ready threads, in FIFO event
+  order. Each core gives an ordinary ready thread a turn after an IRQ turn
+  when available, so sustained interrupts cannot starve normal work.
+- Process crashes are always recorded in `dmesg`. Fault diagnostics are
+  printed to the console only if the process owns it (foreground or
+  attached); background crashes no longer interrupt the console. Nested
+  thread faults use their owner process's console status.
+
+### Startup recovery
+
+- Added an opt-in restart flag for background startup apps. `--add`,
+  `--delete`, `--disable` and `--enable` are prefixed options; use
+  `startup --add --restart <0|1> <command> [args]` when adding an app or
+  `startup --restart <index> <0|1>` to change an existing entry.
+- Faults and nonzero app exits trigger up to five retries, with delays of
+  0, 50, 200, 500 and 1000 ms. Another crash stops automatic restarts.
+  Normal exits, graceful cancellation and forced kills do not restart;
+  shell commands cannot be configured to restart.
+- Added a RESTART column to the startup table and a kernel exit-reason ring
+  for tracking normal, crashed, cancelled and killed processes.
+
+### Shared memory and peripheral coordination
+
+- Added `shared_lookup()` to resolve a key once to a stable mapped view.
+  `shared_view_read()` then copies consistent values without an SVC per read;
+  registration and publication remain kernel-managed.
+- Fixed unpublished scalar values to display as zero rather than
+  uninitialized data. Published boolean values display as `true` or `false`.
+- Added kernel-owned, cancelable locks for I2C0/1, SPI0/1 and PWM slices
+  0–11, with automatic release when a thread exits. The I2C and SPI drivers
+  hold their bus locks across complete transactions; channels on the same PWM
+  slice must coordinate because they share divider and wrap settings.
+- Added GPIO edge IRQ handles with rising/falling event wakeups and optional
+  timeouts, plus privileged I2C initialization for applications.
+
+### Touch hardware
+
+- Added `cst816d` touch driver. The driver publishes touch state and raw 
+  coordinates, supports IRQ wakeups with a polling fallback, and requires an 
+  explicit IRQ or `--no-irq` choice. Reset is optional and not assumed.
+
 ## 1.02 (2026-12-24)
 
 ### Peripheral access and drivers

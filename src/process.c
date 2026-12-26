@@ -162,6 +162,7 @@ static void set_foreground(struct process_session *session)
     if (foreground_session() != session)
     {
         __atomic_store_n(&FOREGROUND, session, __ATOMIC_RELEASE);
+        kernel_set_foreground_process(session ? session->id : 0);
         FOREGROUND_GENERATION++;
     }
 }
@@ -301,7 +302,12 @@ static void process_entry(void *arg)
     // process_format_args(session->context.argc, session->context.argv, arguments, sizeof arguments);
     // kernel_message("process", SEVERITY_NORMAL, "started %s (pid %lu) with %s",
     //                session->process->name, (unsigned long)process_current_id(), arguments);
-    session->process->entry(session->context.argc, session->context.argv);
+    int result = session->process->entry(session->context.argc, session->context.argv);
+    if (result)
+    {
+        kernel_process_exit_code(result);
+    }
+
     if (session->process->cleanup)
     {
         session->process->cleanup();

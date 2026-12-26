@@ -47,12 +47,17 @@ TEST_APP(top);
 TEST_APP(usbboot);
 TEST_APP(watch);
 TEST_APP(blink);
+TEST_APP(hx711);
+TEST_APP(max31865);
+TEST_APP(cst816d);
 #undef TEST_APP
 
 bool process_register(const struct process *const *apps, size_t count)
 {
     assert(stdio_started && !registered && !console_created);
-    assert(count == 15 && strcmp(apps[0]->name, "attach") == 0 && strcmp(apps[14]->name, "blink") == 0);
+    assert(count == 18 && strcmp(apps[0]->name, "attach") == 0 && strcmp(apps[14]->name, "blink") == 0 &&
+           strcmp(apps[15]->name, "hx711") == 0 && strcmp(apps[16]->name, "max31865") == 0 &&
+           strcmp(apps[17]->name, "cst816d") == 0);
     registered = true;
     return true;
 }
@@ -161,7 +166,7 @@ int main(void)
     struct heap_info heap = {.size = 262144, .stacks = 2048, .arena_size = 8192, .arena_bytes = 8192, .shared_size = 4096};
     boot_messages(&cpu, &heap);
     assert(count == 17);
-    assert(strcmp(text("kernel", 0), "PICO MCU Kernel Version 1.01") == 0);
+    assert(strcmp(text("kernel", 0), "PICO MCU Kernel Version 1.03") == 0);
     assert(strcmp(text("kernel", 1), "Credit: Scott Gunn, https://github.com/sjgunn/arm-kernel") == 0);
     assert(strcmp(text("cpu", 0), "RP2350 2x Cortex-M33 @ 350 MHz") == 0);
     assert(strcmp(text("cpu", 1), "Serial E660123456789ABC") == 0);

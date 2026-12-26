@@ -171,6 +171,26 @@ uint32_t arch_spi_get_baudrate(unsigned bus)
     return 0;
 }
 
+uint32_t arch_i2c_init(unsigned bus, uint32_t baudrate)
+{
+    (void)bus;
+    (void)baudrate;
+    return 0;
+}
+
+bool arch_gpio_irq_open(unsigned pin, uint32_t events)
+{
+    (void)pin;
+    (void)events;
+    return false;
+}
+
+void arch_gpio_irq_close(unsigned pin, uint32_t events)
+{
+    (void)pin;
+    (void)events;
+}
+
 int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
 {
     (void)period;
@@ -322,7 +342,13 @@ int main(void)
     kernel_mutex_lock(&held);
     assert(held.owner == b);
     uint64_t fault_position = dmesg_end;
+    kernel_set_foreground_process(second);
+    privileged = false;
+    kernel_set_foreground_process(first);
+    assert(foreground_process_id == second);
+    privileged = true;
     checking_fault_order = true;
+    size_t fault_tail = console_tail;
     assert(kernel_process_fault_details(0x82, 0x20050000, 0x10001234, 1));
     checking_fault_order = false;
     assert(!held.owner);
@@ -331,13 +357,22 @@ int main(void)
     assert(strstr(fault.text, "MemManage CFSR=00000082 PC=10001234 addr=20050000"));
     assert(strstr(fault.text, "; Segmentation Fault"));
     assert(fault.text[strlen(fault.text) - 1] != '\n');
+    assert(console_tail != fault_tail);
+    for (size_t i = 0; i < strlen(fault.text); i++)
+    {
+        assert(console_output[(fault_tail + i) % sizeof console_output] == fault.text[i]);
+    }
+
     assert(console_output[(console_tail + sizeof console_output - 1) % sizeof console_output] == '\n');
     assert(b->state == PROCESS_UNUSED && !process_exists(second) && switches == 1);
+    assert(kernel_process_exit_reason(second) == PROCESS_EXIT_CRASHED);
+    kernel_set_foreground_process(0);
     kernel_current[0] = NULL;
     assert(!process_kill(second));
     kernel_heap_info(&heap);
     assert(!b->arena_owned);
 
+    kernel_set_foreground_process(replacement);
     for (unsigned i = 0; i < 7; i++)
     {
         uint32_t id = process_create_sized("fault", entry, NULL, 256);
@@ -349,8 +384,11 @@ int main(void)
         static const unsigned kind[] = {2, 2, 1, 3, 3, 1, 1};
         static const char *reason[] = {"Stack Overflow", "Divide by Zero", "Stack Overflow", "Segmentation Fault", NULL, "Stack Overflow", NULL};
         uint32_t address = i == 5 ? (uintptr_t)t->arena + 8 : 0;
+        fault_tail = console_tail;
         assert(kernel_process_fault_details(cfsr[i], address, 0, kind[i]));
+        assert(console_tail == fault_tail);
         assert(t->state == PROCESS_UNUSED && !process_exists(id));
+        assert(kernel_process_exit_reason(id) == PROCESS_EXIT_CRASHED);
         assert(kernel_message_read(&position, &fault));
         if (reason[i])
         {
@@ -365,6 +403,7 @@ int main(void)
         kernel_current[0] = NULL;
     }
 
+    kernel_set_foreground_process(0);
     assert(!process_create_with_heap("oversize", entry, NULL, 256, KERNEL_ARENA_SIZE));
     assert(!process_create_with_heap("stack", entry, NULL, KERNEL_ARENA_SIZE, 0));
     fail_arena = true;
@@ -377,7 +416,11 @@ int main(void)
     overflowed->on_core = true;
     kernel_current[0] = overflowed;
     uint64_t overflow_position = dmesg_end;
+    fault_tail = console_tail;
+    kernel_set_foreground_process(overflow);
     kernel_pick_next();
+    assert(console_tail != fault_tail);
+    kernel_set_foreground_process(0);
     assert(overflowed->state == PROCESS_UNUSED && !process_exists(overflow));
     assert(kernel_message_read(&overflow_position, &fault));
     assert(strstr(fault.text, "; Stack Overflow"));
@@ -424,6 +467,35 @@ int main(void)
     assert(shared_info.used == 2 * SHARED_VALUE_HEADER_SIZE + 8 + 4);
     assert(shared_publish("can.rx", can, sizeof can));
     assert(shared_read("can.rx", shared_entry, sizeof buffer) && shared_entry->index == 0 && shared_entry->count == 2);
+
+    const struct shared_view *value_view = shared_lookup("value");
+    assert(value_view && (uintptr_t)value_view->value % 8 == 0 && value_view->type == SHARED_TYPE_U32);
+    assert(value_view->sequence == 2);
+    assert(!shared_lookup("missing"));
+    uint32_t direct = 0;
+    size_t direct_length = 0;
+    assert(shared_view_read(value_view, &direct, sizeof direct, &direct_length) && direct == value && direct_length == sizeof direct);
+    assert(!shared_view_read(value_view, &direct, sizeof direct - 1, &direct_length));
+    uint32_t replacement_value = 0x87654321;
+    assert(shared_publish("value", &replacement_value, sizeof replacement_value));
+    assert(shared_lookup("value") == value_view && shared_view_read(value_view, &direct, sizeof direct, &direct_length) && direct == replacement_value);
+    assert(value_view->sequence == 4);
+    const struct shared_view *bytes_view = shared_lookup("can.rx");
+    uint8_t direct_bytes[8];
+    assert(bytes_view && shared_view_read(bytes_view, direct_bytes, sizeof direct_bytes, &direct_length));
+    assert(direct_length == sizeof direct_bytes && memcmp(direct_bytes, can, sizeof can) == 0);
+
+    assert(shared_register("flag", SHARED_TYPE_BOOL, 0));
+    memset(shared_entry->value, 0xa5, 8);
+    assert(shared_read("flag", shared_entry, sizeof buffer));
+    assert(shared_entry->len == 0 && shared_entry->count == 0 && shared_entry->value[0] == 0);
+    const struct shared_view *flag_view = shared_lookup("flag");
+    bool flag = true;
+    assert(flag_view && shared_view_read(flag_view, &flag, sizeof flag, &direct_length) && !flag && !direct_length);
+    assert(shared_register("signed", SHARED_TYPE_I16, 0));
+    memset(shared_entry->value, 0xa5, 8);
+    assert(shared_snapshot(3, shared_entry, sizeof buffer));
+    assert(shared_entry->len == 0 && shared_entry->count == 0 && shared_entry->value[0] == 0 && shared_entry->value[1] == 0);
 
     char key[SHARED_KEY_SIZE];
     for (unsigned i = 0; i < SHARED_POOL_SIZE; i++)
@@ -490,5 +562,28 @@ int main(void)
     second_worker->state = PROCESS_UNUSED;
     kernel_heap_info(&heap);
     assert(!owner->arena_owned);
+
+    parent = process_create_sized("nested", entry, NULL, 256);
+    assert(parent);
+    owner = thread_by_id(parent);
+    assert(owner);
+    kernel_current[0] = owner;
+    child = thread_spawn("faulting child", entry, NULL, 256);
+    assert(child && child != parent);
+    worker = thread_by_id(child);
+    assert(worker);
+    kernel_set_foreground_process(parent);
+    kernel_current[0] = worker;
+    fault_tail = console_tail;
+    fault_position = dmesg_end;
+    assert(kernel_process_fault_details(0x82, 0, 0, 1));
+    assert(console_tail != fault_tail);
+    assert(kernel_message_read(&fault_position, &fault));
+    assert(strstr(fault.text, "faulting child") && strstr(fault.text, "MemManage"));
+    assert(kernel_process_exit_reason(parent) == PROCESS_EXIT_CRASHED);
+    assert(worker->state == PROCESS_UNUSED && process_exists(parent));
+    kernel_set_foreground_process(0);
+    kernel_current[0] = NULL;
+    assert(process_kill(parent));
     puts("arena tests passed");
 }

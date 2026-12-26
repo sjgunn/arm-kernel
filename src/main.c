@@ -25,6 +25,7 @@ extern const struct process app_counter;  // App counter.
 extern const struct process app_blink;    // App blink.
 extern const struct process app_hx711;    // App hx711.
 extern const struct process app_max31865; // App max31865.
+extern const struct process app_cst816d; // App cst816d.
 
 static const struct process *const processes[] = {
     &app_attach,
@@ -44,6 +45,7 @@ static const struct process *const processes[] = {
     &app_blink,
     &app_hx711,
     &app_max31865,
+    &app_cst816d,
 }; // Processes to register.
 
 /**
@@ -150,7 +152,7 @@ static void boot_messages(const struct cpu_info *cpu, const struct heap_info *he
         "disabled";
 #endif
 
-    kernel_message("kernel", SEVERITY_NORMAL, "PICO MCU Kernel Version 1.02");
+    kernel_message("kernel", SEVERITY_NORMAL, "PICO MCU Kernel Version 1.03");
     kernel_message("kernel", SEVERITY_NORMAL, "Credit: Scott Gunn, https://github.com/sjgunn/arm-kernel");
     kernel_message("cpu", SEVERITY_NORMAL, "%s %ux %s @ %lu MHz", cpu->chip, cpu->cores, cpu->core, (unsigned long)(cpu->clock_hz / 1000000));
     kernel_message("cpu", SEVERITY_NORMAL, "Serial %s", cpu->serial);

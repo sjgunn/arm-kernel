@@ -148,6 +148,26 @@ uint32_t arch_spi_get_baudrate(unsigned bus)
     return 0;
 }
 
+uint32_t arch_i2c_init(unsigned bus, uint32_t baudrate)
+{
+    (void)bus;
+    (void)baudrate;
+    return 0;
+}
+
+bool arch_gpio_irq_open(unsigned pin, uint32_t events)
+{
+    (void)pin;
+    (void)events;
+    return false;
+}
+
+void arch_gpio_irq_close(unsigned pin, uint32_t events)
+{
+    (void)pin;
+    (void)events;
+}
+
 int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
 {
     (void)period;
@@ -316,6 +336,61 @@ int main(void)
     ticks = UINT32_MAX;
     kernel_tick();
     assert(uptime_ticks == 151 && snapshot(threads[3].id).age_us == 51 * KERNEL_TICK_MS * 1000);
+
+    kernel_current[0] = NULL;
+    kernel_current[1] = NULL;
+    irq_queue_count = 0;
+    normal_due[0] = normal_due[1] = false;
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
+    {
+        threads[i].state = PROCESS_UNUSED;
+        threads[i].on_core = false;
+        threads[i].irq_queued = false;
+    }
+
+    init_thread(&threads[0], "normal A", stack_a, sizeof stack_a, entry, NULL);
+    init_thread(&threads[1], "irq B", stack_b, sizeof stack_b, entry, NULL);
+    init_thread(&threads[2], "irq C", stack_c, sizeof stack_c, entry, NULL);
+    init_thread(&threads[3], "normal D", stack_d, sizeof stack_d, entry, NULL);
+    int first_irq, second_irq;
+    threads[1].state = PROCESS_BLOCKED;
+    threads[1].waiting_for = &second_irq;
+    threads[2].state = PROCESS_BLOCKED;
+    threads[2].waiting_for = &first_irq;
+    last_slot = KERNEL_MAX_PROCESSES - 1;
+    assert(wake_waiters_irq(&first_irq) && wake_waiters_irq(&second_irq));
+    assert(irq_queue_count == 2 && threads[2].irq_queued && threads[1].irq_queued);
+    assert(kernel_pick_next() == &threads[2]);
+    assert(kernel_pick_next() == &threads[0]);
+    assert(kernel_pick_next() == &threads[1]);
+    assert(!irq_queue_count && !threads[2].irq_queued && !threads[1].irq_queued);
+
+    kernel_current[0] = NULL;
+    threads[0].on_core = false;
+    threads[1].on_core = false;
+    threads[2].on_core = false;
+    normal_due[0] = false;
+    threads[3].state = PROCESS_BLOCKED;
+    threads[3].waiting_for = &first_irq;
+    threads[3].on_core = true;
+    assert(wake_waiters_irq(&first_irq) && irq_queue_count == 1);
+    assert(kernel_pick_next() == &threads[1]);
+    threads[3].on_core = false;
+    assert(kernel_pick_next() == &threads[3]);
+
+    kernel_current[0] = NULL;
+    threads[0].on_core = false;
+    threads[1].on_core = false;
+    threads[3].on_core = false;
+    irq_queue_push(&threads[0]);
+    init_thread(&threads[0], "reused", stack_a, sizeof stack_a, entry, NULL);
+    assert(irq_queue_pop() == NULL && !irq_queue_count && !threads[0].irq_queued);
+    for (unsigned i = 0; i < KERNEL_MAX_PROCESSES; i++)
+    {
+        threads[i].state = PROCESS_UNUSED;
+        threads[i].on_core = false;
+        threads[i].irq_queued = false;
+    }
 
     assert(!kernel_started());
     kernel_current[0] = NULL;

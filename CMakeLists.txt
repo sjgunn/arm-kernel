@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.13)
 
 # RP2350 Arm Cortex-M33 only (for example pico2 or pico2_w).
 set(PICO_BOARD pico2 CACHE STRING "Board type")
+list(APPEND PICO_BOARD_HEADER_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src/boards")
 
 include(pico_sdk_import.cmake)
 
@@ -35,6 +36,7 @@ add_executable(rp2350_kernel
     src/apps/system/watch.c
     src/apps/drivers/hx711.c
     src/apps/drivers/max31865.c
+    src/apps/drivers/cst816d.c
     src/apps/counter.c
     src/apps/test.c
     src/apps/thread.c
@@ -102,6 +104,7 @@ target_link_libraries(rp2350_kernel
     hardware_flash
     hardware_pio
     hardware_spi
+    hardware_i2c
     pico_flash
 )
 

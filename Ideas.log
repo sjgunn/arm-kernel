@@ -19,16 +19,24 @@
 [x] Startup configuration, apps to run on startup
 [x] Rebuild and understand blink
 [x] USB Identifier
-[ ] IRQ priority processing
-[ ] Start-up apps to automatically restart on fault
-[ ] Real-time processing, no context switches for the current process
+[x] IRQ priority processing
+[x] Start-up apps to automatically restart on fault
+[ ] Real-time processing, no context switches for the current process (Is this necessary?)
 [ ] Hub75 LED matrix control
 [ ] MCP2517 CAN controller
-[x] Max31865 PT100/PT1000 RTD sensor
-[x] HX711 load cell amplifier
-[ ] I2C battery management system
-[ ] SPI Analog-to-digital converter
+[x] MAX31865 PT100/PT1000 RTD sensor Driver
+[x] HX711 load cell amplifier Driver
+[ ] INA219 I2C battery management system Driver
+[ ] MCP2008 SPI Analog-to-digital converter Driver
 [ ] Interprocessor communication
 [ ] Read and write to an SD Card
 [ ] Load a process from external storage
 [x] Move startup flash storage elsewhere, its being overwritten on .uf2 flashing
+[ ] ST7789T3 Display Driver
+[x] CST816D Touch Driver
+[ ] QMI8658A 6-axis IMU Driver
+[ ] SPI External Flash Memory
+[ ] GPIO level change Interrupt test
+[ ] PWM output control
+[x] Return pointer to shared memory entry based on name
+[ ] Get flash storage information and append to boot messages 

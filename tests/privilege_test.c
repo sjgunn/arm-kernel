@@ -166,6 +166,28 @@ uint32_t arch_spi_get_baudrate(unsigned bus)
     return bus < 2 ? spi_baud[bus] : 0;
 }
 
+uint32_t arch_i2c_init(unsigned bus, uint32_t baudrate)
+{
+    return bus < 2 && baudrate == 400000 ? baudrate : 0;
+}
+
+static unsigned gpio_irq_closes;
+static uint32_t gpio_irq_mask;
+
+bool arch_gpio_irq_open(unsigned pin, uint32_t events)
+{
+    assert(pin == 29 && events == KERNEL_GPIO_IRQ_RISE);
+    gpio_irq_mask = events;
+    return true;
+}
+
+void arch_gpio_irq_close(unsigned pin, uint32_t events)
+{
+    assert(pin == 29 && events == KERNEL_GPIO_IRQ_RISE);
+    gpio_irq_mask = 0;
+    gpio_irq_closes++;
+}
+
 int32_t arch_alarm_schedule(uint32_t period, uint32_t token)
 {
     alarm_period = period;
@@ -321,6 +343,31 @@ int main(void)
     assert(shared_count() == 1);
     struct shared_pool_info shared;
     assert(shared_info_result(&shared) == SHARED_OK && shared.count == 1);
+    assert(shared_register("fast", SHARED_TYPE_U16, 0));
+    unsigned before_lookup = calls;
+    const struct shared_view *fast = shared_lookup("fast");
+    assert(fast && calls == before_lookup + 1);
+    uint16_t fast_value = 42;
+    assert(shared_publish("fast", &fast_value, sizeof fast_value));
+    size_t fast_length = 0;
+    uint16_t fast_read = 0;
+    unsigned before_fast_read = calls;
+    assert(shared_view_read(fast, &fast_read, sizeof fast_read, &fast_length));
+    assert(fast_read == 42 && fast_length == sizeof fast_read && calls == before_fast_read);
+    assert(!kernel_bus_lock(KERNEL_BUS_I2C, 2));
+    assert(kernel_bus_lock(KERNEL_BUS_I2C, 0));
+    assert(!kernel_bus_try_lock(KERNEL_BUS_I2C, 0));
+    assert(!kernel_bus_unlock(KERNEL_BUS_I2C, 1));
+    kernel_current[0] = &threads[1];
+    assert(kernel_bus_lock_impl(KERNEL_BUS_I2C, 0) == 0 && threads[1].state == PROCESS_BLOCKED);
+    kernel_current[0] = &threads[0];
+    assert(kernel_bus_unlock(KERNEL_BUS_I2C, 0) && threads[1].state == PROCESS_READY);
+    kernel_current[0] = &threads[1];
+    assert(kernel_bus_lock_impl(KERNEL_BUS_I2C, 0) == 1);
+    assert(kernel_bus_unlock(KERNEL_BUS_I2C, 0));
+    kernel_current[0] = &threads[0];
+    assert(kernel_bus_lock(KERNEL_BUS_PWM, 11) && kernel_bus_unlock(KERNEL_BUS_PWM, 11));
+    assert(!kernel_bus_lock(KERNEL_BUS_PWM, 12));
     uint32_t worker_id = thread_spawn("worker", entry, NULL, 256);
     assert(worker_id && worker_id != parent);
     struct thread *worker = &threads[2];
@@ -373,6 +420,27 @@ int main(void)
     assert(kernel_spi_get_baudrate(0) == 2000000);
     assert(kernel_spi_deinit(0) && !kernel_spi_deinit(0));
     assert(!kernel_spi_get_baudrate(0) && !kernel_spi_set_baudrate(0, 1000000));
+    assert(kernel_i2c_init(0, 400000) == 400000 && !kernel_i2c_init(2, 400000));
+    assert(kernel_bus_lock(KERNEL_BUS_SPI, 1));
+    assert(!kernel_gpio_irq_open(48, KERNEL_GPIO_IRQ_RISE));
+    uint32_t irq = kernel_gpio_irq_open(29, KERNEL_GPIO_IRQ_RISE);
+    assert(irq == 30 && gpio_irq_mask == KERNEL_GPIO_IRQ_RISE);
+    assert(kernel_gpio_irq_open(29, KERNEL_GPIO_IRQ_RISE) == irq);
+    assert(kernel_gpio_irq_wait_impl(irq, 1) == 0 && threads[0].state == PROCESS_BLOCKED);
+    kernel_gpio_irq_fired(29, KERNEL_GPIO_IRQ_FALL);
+    assert(threads[0].state == PROCESS_BLOCKED);
+    kernel_gpio_irq_fired(29, KERNEL_GPIO_IRQ_RISE);
+    assert(threads[0].state == PROCESS_READY && threads[0].irq_queued);
+    assert(kernel_gpio_irq_wait_impl(irq, 1) == 1);
+    assert(kernel_gpio_irq_wait_impl(irq, 1) == 0 && threads[0].state == PROCESS_BLOCKED);
+    kernel_tick();
+    assert(threads[0].state == PROCESS_READY && threads[0].wait_expired);
+    assert(kernel_gpio_irq_wait_impl(irq, 1) == 2);
+    assert(kernel_gpio_irq_close(irq) && gpio_irq_closes == 1);
+    assert(!kernel_gpio_irq_close(irq));
+    assert(kernel_gpio_irq_open(29, KERNEL_GPIO_IRQ_RISE) == irq);
+    irq_queue_count = 0;
+    threads[0].irq_queued = false;
 
     uint32_t alarm = kernel_alarm_create(250);
     assert(alarm && alarm == alarm_token && alarm_period == 250);
@@ -380,6 +448,7 @@ int main(void)
     assert(kernel_alarm_wait_impl(alarm) == 0 && threads[0].state == PROCESS_BLOCKED);
     assert(kernel_alarm_fired(alarm + 1) == 0);
     assert(kernel_alarm_fired(alarm) == -250000);
+    assert(threads[0].irq_queued);
     assert(kernel_alarm_wait(alarm));
     assert(kernel_alarm_cancel(alarm) && alarm_cancelled == 1);
     assert(!kernel_alarm_wait(alarm) && kernel_alarm_fired(alarm) == 0);
@@ -392,8 +461,11 @@ int main(void)
     before = switches;
     assert(kernel_syscall(KERNEL_SYSCALL_EXIT, 0, 0, 0) == 0);
     assert(threads[0].state == PROCESS_UNUSED && switches == before + 1);
+    assert(kernel_process_exit_reason(parent) == PROCESS_EXIT_NORMAL);
     assert(!find_alarm(alarm) && alarm_cancelled == 2);
     assert(!pio_active && pio_closes == 2);
+    assert(!gpio_irq_mask && gpio_irq_closes == 2);
+    assert(!bus_mutex[KERNEL_BUS_SPI][1].owner);
     threads[0].state = PROCESS_READY;
 
     privileged = true;
