@@ -6,8 +6,8 @@ unprivileged and have private stacks and heaps. The trusted console starts at
 boot and provides UART and optional USB serial access.
 
 RP2040 and RP2350 RISC-V are not supported. The `v0.1` branch is the earlier
-snapshot; `main` is the current implementation (1.03). See
-[CHANGELOG.md](CHANGELOG.md) for the differences between 1.00, 1.01, 1.02 and 1.03.
+snapshot; `main` is the current implementation (1.04). See
+[CHANGELOG.md](CHANGELOG.md) for the differences between 1.00, 1.01, 1.02, 1.03 and 1.04.
 
 ## Why this project exists
 
@@ -110,11 +110,13 @@ as `PICO RP2350 Kernel Console`, retaining USB ID `2e8a:0009`.
 | `shared` | Show the packed shared-value dictionary |
 | `test 0`, `test 1`, `test 2` | Exercise stack overflow, illegal memory and divide by zero |
 | `test 3` / `test publish` | Register and publish example shared values |
+| `test 5 1` / `test 5 2` | Bounce a colored square or run Doom-style fire on the ST7789T3 |
 | `thread [-n N]` | Run nested workers for 20 seconds, up to available slots |
 | `counter [period_ms]` | Periodically publish a counter in shared memory |
 | `blink [--alarm] [period_ms]` | Toggle Pico 2 GPIO25; default 250 ms |
 | `hx711 --clock <pin> --data <pin> --key <key> [--gain <gain>]` | Read an HX711 via PIO; gain 128 (A), 32 (B), or 64 (A) |
 | `cst816d (--irq <pin>|--no-irq) [--baud <hz>] [--key <prefix>] [--poll <ms>]` | Read the Waveshare touch controller and publish touch state/coordinates |
+| `st7789t3 --mosi <pin> --sclk <pin> --cs <pin> --dc <pin> [options]` | Drive an ST7789T3 and expose a writable RGB565 framebuffer |
 | `startup` | List persistent startup entries |
 | `dmesg` | Print the kernel message ring, oldest first |
 | `reboot` | Reboot the flashed firmware |
@@ -228,6 +230,27 @@ provided; on Waveshare GP20 is shared with the LCD and pulsing it resets both.
 The ST7789T3 display is not driven by this command. For example:
 `cst816d --irq 29 --width 320 --height 240`.
 
+`st7789t3` drives the same board's display. All GPIOs are parameters:
+`--mosi`/`--din`, `--sclk`/`--clk`, `--cs`, `--dc`, optional `--reset`/`--rst`
+and `--bl`/`--backlight`. `--spi <0|1>` defaults to 0; MOSI and SCLK must
+match that hardware controller. SPI defaults to 20 MHz. Other options are
+`--baud <hz>`, `--width <pixels>` (240), `--height <pixels>` (320),
+`--rotation <0|90|180|270>`, `--key <name>` (`st7789t3`), `--no-invert`,
+`--bl-active-low`, `--brightness <0-255>` (255), `--poll <1-1000 ms>` (10)
+and `--test` for color bars. Brightness uses PWM: 0 is off and 255 is full.
+Rotation swaps the logical width and height for 90/270 degrees. For example:
+
+```text
+st7789t3 --spi 0 --mosi 19 --sclk 18 --cs 17 --dc 16 --bl 15 --rst 20 --brightness 128 --test
+```
+
+GP20 is shared with touch reset; omit `--rst` if another process owns that
+reset, or reinitialize touch after resetting the display. The driver sends
+dirty rectangles using a process-owned DMA channel and native 16-bit SPI words.
+Full-width contiguous regions use one DMA transfer; padded or partial rows
+use one transfer per row. `--no-dma` selects blocking 16-bit SPI for comparison;
+software SPI is not supported.
+
 `kernel_clock_hz()` exposes the configured system clock without a syscall.
 `wait_us()` uses it with the Pico SDK cycle-based busy-wait helper for short
 delays; it does not access timer registers. It may run longer if an interrupt
@@ -256,6 +279,46 @@ are little-endian; strings and byte arrays preserve their bytes.
 
 Registration and publication are atomic across cores. The pool is separate
 from fixed shared RAM used by the console and process registry.
+
+### Named writable framebuffer
+
+`shared.h` also exposes one named RGB565 framebuffer in the MPU-mapped shared
+region. The driver claims it once with `shared_region_claim(name, width, height)`;
+apps resolve it with `shared_region_lookup(name)`. The region is read/write for
+all apps and remains kernel-owned. The default 240x320 frame uses 153,600
+bytes, plus a 64-byte header; the maximum is 320 pixels on either axis and
+153,600 bytes including stride padding. The existing dictionary limit remains
+256 bytes per value.
+
+Use `shared_region_lock(region)`, write through `shared_region_pixel(region, x, y)`
+or the native RGB565 `pixels` array, then call `shared_region_unlock(region)`.
+Mark changes with `shared_region_dirty(region, &rect)` using a
+`struct shared_region_rect` with `x`, `y`, `width` and `height`. This writes
+an atomic 32x32 tile bitmap directly in shared RAM; no SVC is needed for
+dirty notifications or brightness updates. The driver polls and sends the
+bounding rectangle of changed tiles. The mutex uses the existing generic
+kernel mutex SVC and is automatically released when its holding thread exits.
+Only the driver can release the region; its exit also releases it automatically.
+A cached pointer remains mapped, but lookup returns `NULL` while unclaimed;
+check `generation` if retaining it across a driver restart.
+
+Apps can call `shared_region_set_brightness(region, 0..255)` to change PWM
+brightness without an SVC; `shared_region_brightness(region)` reads it. The
+driver also registers and publishes `st7789t3:width` (u16), `st7789t3:height`
+(u16), `st7789t3:bitdepth` (u8, 16) and `st7789t3:brightness` (u8, 0–255).
+Apps can also publish a `uint8_t` to `st7789t3:brightness` to control the
+backlight; the driver reads that dictionary entry without an SVC per poll and
+keeps it synchronized with direct region updates. `--key` changes the prefix
+(up to 13 characters).
+
+`test 5 1` (or `test 5`) bounces a 4x4 colored square with a 1-pixel black
+border. `test 5 2` runs a Doom/PSX-style fire effect. Both clear the display
+at startup and use `st7789t3` by default; append `--key <display>` for a
+custom driver key. Start the display driver first. The defaults are 60 FPS
+for the ball and 30 FPS for fire; append `--fps <1-1000>` to cap them or
+`--fps 0` to run uncapped. Fire marks the entire framebuffer each frame.
+The foreground test prints measured render FPS and, for fire, completed
+display FPS once per second; these can differ when SPI is the bottleneck.
 
 ## Startup configuration
 

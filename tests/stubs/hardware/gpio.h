@@ -8,6 +8,7 @@
 #define NUM_BANK0_GPIOS 30
 #define GPIO_FUNC_SPI 1
 #define GPIO_FUNC_I2C 3
+#define GPIO_FUNC_PWM 4
 
 void gpio_init(unsigned pin);
 void gpio_set_dir(unsigned pin, bool out);

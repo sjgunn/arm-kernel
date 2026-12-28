@@ -74,6 +74,7 @@ static bool heap_free_block(struct thread *owner, void *memory);
 static struct thread *self(void);
 static unsigned syscall_semaphore_wait(struct kernel_semaphore *s, bool cancelable);
 static void record_process_exit(uint32_t id, enum process_exit_reason reason);
+static void release_shared_region_locked(void);
 
 static struct thread threads[KERNEL_MAX_PROCESSES]; // Scheduler slots for process and nested-thread contexts.
 static struct
@@ -89,6 +90,14 @@ static size_t shared_pool_used;      // Bytes currently used by the packed share
 static uint32_t shared_pool_count;   // Number of registered shared values.
 static uint32_t shared_cache_offsets[256]; // Stable mapped cache offsets indexed by dictionary index.
 static size_t shared_cache_used; // Bytes currently used by the mapped shared view cache.
+static struct
+{
+    char name[SHARED_KEY_SIZE];
+    uint32_t owner;
+    uint32_t width;
+    uint32_t height;
+    uint32_t generation;
+} region_state;
 static uint8_t console_output[8192]; // Kernel queue for unprivileged console output.
 static size_t console_head;          // Next queued console byte to drain.
 static size_t console_tail;          // Next queued console byte to write.
@@ -111,6 +120,13 @@ static uint32_t pio_owner[KERNEL_MAX_PIO];                           // Owning p
 static uint32_t gpio_irq_owner[KERNEL_MAX_GPIO_IRQ];                 // Owning process IDs for GPIO edge interrupts.
 static uint32_t gpio_irq_events[KERNEL_MAX_GPIO_IRQ];                // Enabled edge masks for GPIO interrupts.
 static struct kernel_semaphore gpio_irq_signal[KERNEL_MAX_GPIO_IRQ]; // Coalesced GPIO event signals.
+static struct
+{
+    uint32_t owner;
+    bool active;
+    struct thread *waiter;
+    struct kernel_semaphore signal;
+} spi_dma[2];
 static struct thread idle[KERNEL_CORES];                             // Whether this entry is a kernel idle thread.
 static uint8_t idle_stack[KERNEL_CORES][IDLE_STACK_SIZE] __attribute__((aligned(8)));
 static unsigned last_slot = KERNEL_MAX_PROCESSES - 1;           // Round-robin cursor shared by both cores.
@@ -460,6 +476,11 @@ static bool release_process_mutexes(struct thread *t)
     bool woke = false;
     if (t && t->process_owner)
     {
+        if (region_state.owner == t->process_id)
+        {
+            release_shared_region_locked();
+        }
+
         for (unsigned i = 0; i < KERNEL_MAX_GPIO_IRQ; i++)
         {
             if (gpio_irq_owner[i] == t->process_id)
@@ -478,6 +499,18 @@ static bool release_process_mutexes(struct thread *t)
             {
                 arch_pio_close(i + 1);
                 pio_owner[i] = 0;
+            }
+        }
+
+        for (unsigned i = 0; i < 2; i++)
+        {
+            if (spi_dma[i].owner == t->process_id)
+            {
+                arch_spi_dma_close(i);
+                spi_dma[i].owner = 0;
+                spi_dma[i].active = false;
+                spi_dma[i].waiter = NULL;
+                spi_dma[i].signal.count = 0;
             }
         }
 
@@ -2946,6 +2979,250 @@ static bool shared_key_valid(const char *key)
     return false;
 }
 
+static struct shared_region *shared_region_memory(void)
+{
+    return (struct shared_region *)(shared_memory + KERNEL_SHARED_REGION_OFFSET);
+}
+
+static bool shared_region_active(struct shared_region *region)
+{
+    return region == shared_region_memory() && region_state.owner != 0;
+}
+
+static bool shared_region_owner(struct thread *t)
+{
+    return t && t->process_id && t->process_id == region_state.owner;
+}
+
+static void release_shared_region_locked(void)
+{
+    if (!region_state.owner)
+    {
+        return;
+    }
+
+    region_state.owner = 0;
+    region_state.name[0] = '\0';
+    struct shared_region *region = shared_region_memory();
+    __atomic_store_n(&region->active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&region->generation, ++region_state.generation, __ATOMIC_RELEASE);
+}
+
+static struct shared_region *shared_region_claim_impl(const char *name, uint32_t width, uint32_t height)
+{
+    struct thread *t = self();
+    if (!t || !t->process_id || !shared_key_valid(name) || !width || !height ||
+        width > SHARED_REGION_MAX_WIDTH || height > SHARED_REGION_MAX_HEIGHT)
+    {
+        return NULL;
+    }
+
+    uint32_t stride = ((width * 2 + 31) / 32) * 32;
+    if (stride * height > SHARED_REGION_CAPACITY)
+    {
+        return NULL;
+    }
+
+    uint32_t lock = arch_lock();
+    if (region_state.owner)
+    {
+        bool same = region_state.owner == t->process_id && strcmp(region_state.name, name) == 0 &&
+                    region_state.width == width && region_state.height == height;
+        arch_unlock(lock);
+        return same ? shared_region_memory() : NULL;
+    }
+
+    struct shared_region *region = shared_region_memory();
+    region->width = width;
+    region->height = height;
+    region->stride = stride;
+    region->format = SHARED_REGION_RGB565;
+    __atomic_store_n(&region->frames, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&region->brightness, 255, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < SHARED_REGION_TILE_WORDS; i++)
+    {
+        __atomic_store_n(&region->dirty[i], 0, __ATOMIC_RELEASE);
+    }
+
+    __atomic_store_n(&region->generation, ++region_state.generation, __ATOMIC_RELEASE);
+    __atomic_store_n(&region->active, 1, __ATOMIC_RELEASE);
+    strcpy(region_state.name, name);
+    region_state.owner = t->process_id;
+    region_state.width = width;
+    region_state.height = height;
+    arch_unlock(lock);
+    return region;
+}
+
+static struct shared_region *shared_region_lookup_impl(const char *name)
+{
+    if (!shared_key_valid(name))
+    {
+        return NULL;
+    }
+
+    uint32_t lock = arch_lock();
+    bool found = region_state.owner && strcmp(region_state.name, name) == 0;
+    arch_unlock(lock);
+    return found ? shared_region_memory() : NULL;
+}
+
+static bool shared_region_release_impl(struct shared_region *region)
+{
+    uint32_t lock = arch_lock();
+    if (!shared_region_active(region) || !shared_region_owner(self()))
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    release_shared_region_locked();
+    arch_unlock(lock);
+    return true;
+}
+
+static uint32_t kernel_spi_dma_open_impl(unsigned bus)
+{
+    struct thread *caller = self();
+    if (bus >= 2 || !caller || !caller->process_id)
+    {
+        return 0;
+    }
+
+    uint32_t lock = arch_lock();
+    if (spi_dma[bus].owner || !arch_spi_dma_open(bus))
+    {
+        arch_unlock(lock);
+        return 0;
+    }
+
+    spi_dma[bus].owner = caller->process_id;
+    spi_dma[bus].active = false;
+    spi_dma[bus].waiter = NULL;
+    spi_dma[bus].signal.count = 0;
+    arch_unlock(lock);
+    return bus + 1;
+}
+
+static unsigned kernel_spi_dma_write_impl(uint32_t handle, const uint16_t *data, size_t pixels)
+{
+    struct thread *caller = self();
+    if (handle < 1 || handle > 2 || !caller || !caller->process_id)
+    {
+        return 2;
+    }
+
+    unsigned bus = handle - 1;
+    uint32_t lock = arch_lock();
+    if (spi_dma[bus].owner != caller->process_id)
+    {
+        arch_unlock(lock);
+        return 2;
+    }
+
+    if (caller->cancel_requested)
+    {
+        if (spi_dma[bus].active && spi_dma[bus].waiter == caller)
+        {
+            arch_spi_dma_close(bus);
+            spi_dma[bus].owner = 0;
+            spi_dma[bus].active = false;
+            spi_dma[bus].waiter = NULL;
+            spi_dma[bus].signal.count = 0;
+        }
+
+        arch_unlock(lock);
+        return 2;
+    }
+
+    if (!spi_dma[bus].active)
+    {
+        if (!data || (uintptr_t)data % 2 || !pixels || pixels > 0x0fffffffu || !process_readable(caller, (uintptr_t)data, pixels * 2))
+        {
+            arch_unlock(lock);
+            return 2;
+        }
+
+        spi_dma[bus].signal.count = 0;
+        if (!arch_spi_dma_start(bus, data, pixels))
+        {
+            arch_unlock(lock);
+            return 2;
+        }
+
+        spi_dma[bus].active = true;
+        spi_dma[bus].waiter = caller;
+    }
+
+    else if (spi_dma[bus].waiter != caller)
+    {
+        arch_unlock(lock);
+        return 2;
+    }
+
+    arch_unlock(lock);
+    unsigned result = syscall_semaphore_wait(&spi_dma[bus].signal, true);
+    if (result == 1)
+    {
+        lock = arch_lock();
+        if (spi_dma[bus].owner == caller->process_id && spi_dma[bus].waiter == caller)
+        {
+            spi_dma[bus].active = false;
+            spi_dma[bus].waiter = NULL;
+        }
+
+        arch_unlock(lock);
+    }
+
+    else if (result == 2)
+    {
+        lock = arch_lock();
+        if (spi_dma[bus].owner == caller->process_id && spi_dma[bus].waiter == caller && spi_dma[bus].active)
+        {
+            arch_spi_dma_close(bus);
+            spi_dma[bus].owner = 0;
+            spi_dma[bus].active = false;
+            spi_dma[bus].waiter = NULL;
+            spi_dma[bus].signal.count = 0;
+        }
+
+        arch_unlock(lock);
+    }
+
+    return result;
+}
+
+static bool kernel_spi_dma_close_impl(uint32_t handle)
+{
+    struct thread *caller = self();
+    if (handle < 1 || handle > 2 || !caller || !caller->process_id)
+    {
+        return false;
+    }
+
+    unsigned bus = handle - 1;
+    uint32_t lock = arch_lock();
+    if (spi_dma[bus].owner != caller->process_id)
+    {
+        arch_unlock(lock);
+        return false;
+    }
+
+    arch_spi_dma_close(bus);
+    spi_dma[bus].owner = 0;
+    spi_dma[bus].active = false;
+    spi_dma[bus].waiter = NULL;
+    spi_dma[bus].signal.count = 0;
+    bool woke = wake_waiters(&spi_dma[bus].signal);
+    arch_unlock(lock);
+    if (woke)
+    {
+        arch_wake_cores();
+    }
+
+    return true;
+}
+
 /**
  * @brief Handle entry size for the packed shared-value pool.
  * @param entry Entry function.
@@ -3623,6 +3900,25 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
 
         return 0;
 
+    case KERNEL_SYSCALL_SHARED_REGION_CLAIM:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false))
+        {
+            return (uintptr_t)shared_region_claim_impl((const char *)a, b, c);
+        }
+
+        return 0;
+
+    case KERNEL_SYSCALL_SHARED_REGION_LOOKUP:
+        if (a && process_string(caller, (const char *)a, SHARED_KEY_SIZE, false))
+        {
+            return (uintptr_t)shared_region_lookup_impl((const char *)a);
+        }
+
+        return 0;
+
+    case KERNEL_SYSCALL_SHARED_REGION_RELEASE:
+        return shared_region_release_impl((struct shared_region *)a);
+
     case KERNEL_SYSCALL_STORAGE_GET:
         return (uintptr_t)(process_owner(caller) ? process_owner(caller)->storage : NULL);
 
@@ -3692,6 +3988,15 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
     case KERNEL_SYSCALL_SPI_GET_BAUDRATE:
         return arch_spi_get_baudrate(a);
 
+    case KERNEL_SYSCALL_SPI_DMA_OPEN:
+        return kernel_spi_dma_open_impl(a);
+
+    case KERNEL_SYSCALL_SPI_DMA_WRITE:
+        return kernel_spi_dma_write_impl(a, (const uint16_t *)b, c);
+
+    case KERNEL_SYSCALL_SPI_DMA_CLOSE:
+        return kernel_spi_dma_close_impl(a);
+
     case KERNEL_SYSCALL_I2C_INIT:
         return arch_i2c_init(a, b);
 
@@ -3745,6 +4050,51 @@ uint32_t kernel_spi_set_baudrate(unsigned bus, uint32_t baudrate)
 uint32_t kernel_spi_get_baudrate(unsigned bus)
 {
     return arch_privileged() ? arch_spi_get_baudrate(bus) : CALL(SPI_GET_BAUDRATE, bus, 0, 0);
+}
+
+uint32_t kernel_spi_dma_open(unsigned bus)
+{
+    return arch_privileged() ? kernel_spi_dma_open_impl(bus) : CALL(SPI_DMA_OPEN, bus, 0, 0);
+}
+
+bool kernel_spi_dma_write(uint32_t handle, const uint16_t *data, size_t pixels)
+{
+    for (;;)
+    {
+        unsigned result = arch_privileged() ? kernel_spi_dma_write_impl(handle, data, pixels) :
+                                              CALL(SPI_DMA_WRITE, handle, data, pixels);
+        if (result)
+        {
+            return result == 1;
+        }
+    }
+}
+
+bool kernel_spi_dma_close(uint32_t handle)
+{
+    return arch_privileged() ? kernel_spi_dma_close_impl(handle) : CALL(SPI_DMA_CLOSE, handle, 0, 0);
+}
+
+void kernel_spi_dma_fired(unsigned bus)
+{
+    if (bus >= 2)
+    {
+        return;
+    }
+
+    uint32_t lock = arch_lock();
+    bool woke = false;
+    if (spi_dma[bus].owner && spi_dma[bus].active)
+    {
+        spi_dma[bus].signal.count = 1;
+        woke = wake_waiters_irq(&spi_dma[bus].signal);
+    }
+
+    arch_unlock(lock);
+    if (woke)
+    {
+        arch_wake_cores();
+    }
 }
 
 uint32_t kernel_i2c_init(unsigned bus, uint32_t baudrate)
@@ -4801,6 +5151,23 @@ enum shared_status shared_read_result(const char *key, struct shared_memory_valu
 const struct shared_view *shared_lookup(const char *key)
 {
     return (const struct shared_view *)(arch_privileged() ? (uintptr_t)shared_lookup_impl(key) : CALL(SHARED_LOOKUP, key, 0, 0));
+}
+
+struct shared_region *shared_region_claim(const char *name, uint32_t width, uint32_t height)
+{
+    return (struct shared_region *)(arch_privileged() ? (uintptr_t)shared_region_claim_impl(name, width, height) :
+                                                      CALL(SHARED_REGION_CLAIM, name, width, height));
+}
+
+struct shared_region *shared_region_lookup(const char *name)
+{
+    return (struct shared_region *)(arch_privileged() ? (uintptr_t)shared_region_lookup_impl(name) :
+                                                      CALL(SHARED_REGION_LOOKUP, name, 0, 0));
+}
+
+bool shared_region_release(struct shared_region *region)
+{
+    return arch_privileged() ? shared_region_release_impl(region) : CALL(SHARED_REGION_RELEASE, region, 0, 0);
 }
 
 /**

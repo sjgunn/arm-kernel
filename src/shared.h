@@ -14,6 +14,60 @@
 #define SHARED_VALUE_HEADER_SIZE 43 // Packed shared header size.
 #define SHARED_VIEW_HEADER_SIZE 32  // Aligned, directly readable shared-view header size.
 #define SHARED_CACHE_REGION_SIZE ((SHARED_POOL_SIZE + 31) / 32 * 32) // MPU-aligned cache backing size.
+#define SHARED_REGION_MAX_WIDTH 320
+#define SHARED_REGION_MAX_HEIGHT 320
+#define SHARED_REGION_CAPACITY (240u * 320u * 2u)
+#define SHARED_REGION_HEADER_SIZE 64
+#define SHARED_REGION_SIZE (SHARED_REGION_HEADER_SIZE + SHARED_REGION_CAPACITY)
+#define SHARED_REGION_TILE 32
+#define SHARED_REGION_TILE_COLUMNS ((SHARED_REGION_MAX_WIDTH + SHARED_REGION_TILE - 1) / SHARED_REGION_TILE)
+#define SHARED_REGION_TILE_ROWS ((SHARED_REGION_MAX_HEIGHT + SHARED_REGION_TILE - 1) / SHARED_REGION_TILE)
+#define SHARED_REGION_TILE_WORDS ((SHARED_REGION_TILE_COLUMNS * SHARED_REGION_TILE_ROWS + 31) / 32)
+
+struct thread;
+
+/** Thread mutex and kernel-managed ownership chain. */
+struct kernel_mutex
+{
+    struct thread *owner;
+    struct kernel_mutex *next_owned;
+};
+
+/** Named, writable RGB565 framebuffer; pixels follow the aligned header. */
+struct shared_region
+{
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    uint32_t generation;
+    uint32_t brightness;
+    uint32_t active;
+    uint32_t frames;
+    union
+    {
+        struct kernel_mutex mutex;
+        uint64_t alignment[2];
+    };
+    uint32_t dirty[SHARED_REGION_TILE_WORDS];
+    uint16_t pixels[];
+};
+
+/** Dirty rectangle in pixels, with width and height rather than end coordinates. */
+struct shared_region_rect
+{
+    uint16_t x;
+    uint16_t y;
+    uint16_t width;
+    uint16_t height;
+};
+
+#define SHARED_REGION_RGB565 1
+
+_Static_assert(sizeof(struct shared_region) == SHARED_REGION_HEADER_SIZE, "shared region pixels must be aligned");
+_Static_assert(offsetof(struct shared_region, pixels) == SHARED_REGION_HEADER_SIZE, "shared region pixels must follow the header");
+_Static_assert(SHARED_REGION_SIZE % 32 == 0, "shared region must be MPU aligned");
+_Static_assert(sizeof(struct kernel_mutex) <= sizeof(uint64_t) * 2, "shared mutex must fit in the region header");
 
 /**
  * @brief Supported packed shared-value types.
@@ -224,15 +278,160 @@ enum shared_status shared_read_result(const char *key, struct shared_memory_valu
  */
 const struct shared_view *shared_lookup(const char *key);
 
+/** Claim the one framebuffer for the calling process; dimensions are logical pixels. */
+struct shared_region *shared_region_claim(const char *name, uint32_t width, uint32_t height);
+/** Look up an active region by name, or return NULL while it is unclaimed. */
+struct shared_region *shared_region_lookup(const char *name);
+/** Release a region owned by the calling process. */
+bool shared_region_release(struct shared_region *region);
+
+bool kernel_mutex_lock_cancelable(struct kernel_mutex *mutex);
+void kernel_mutex_unlock(struct kernel_mutex *mutex);
+
+/** Lock pixels cancelably using the existing mutex SVC; cleanup releases it on thread exit. */
+static inline bool shared_region_lock(struct shared_region *region)
+{
+    if (!region || !__atomic_load_n(&region->active, __ATOMIC_ACQUIRE))
+    {
+        return false;
+    }
+
+    uint32_t generation = __atomic_load_n(&region->generation, __ATOMIC_ACQUIRE);
+    if (!kernel_mutex_lock_cancelable(&region->mutex))
+    {
+        return false;
+    }
+
+    if (!__atomic_load_n(&region->active, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&region->generation, __ATOMIC_ACQUIRE) != generation)
+    {
+        kernel_mutex_unlock(&region->mutex);
+        return false;
+    }
+
+    return true;
+}
+
+static inline bool shared_region_unlock(struct shared_region *region)
+{
+    if (!region)
+    {
+        return false;
+    }
+
+    kernel_mutex_unlock(&region->mutex);
+    return true;
+}
+
+/** Mark changed tiles directly in shared RAM; no SVC is required. */
+static inline bool shared_region_dirty(struct shared_region *region, const struct shared_region_rect *rect)
+{
+    if (!region || !__atomic_load_n(&region->active, __ATOMIC_ACQUIRE) || !rect || !rect->width || !rect->height || rect->x >= region->width ||
+        rect->y >= region->height || rect->width > region->width - rect->x ||
+        rect->height > region->height - rect->y)
+    {
+        return false;
+    }
+
+    unsigned first_x = rect->x / SHARED_REGION_TILE;
+    unsigned last_x = (rect->x + rect->width - 1) / SHARED_REGION_TILE;
+    unsigned first_y = rect->y / SHARED_REGION_TILE;
+    unsigned last_y = (rect->y + rect->height - 1) / SHARED_REGION_TILE;
+    for (unsigned y = first_y; y <= last_y; y++)
+    {
+        for (unsigned x = first_x; x <= last_x; x++)
+        {
+            unsigned tile = y * SHARED_REGION_TILE_COLUMNS + x;
+            __atomic_fetch_or(&region->dirty[tile / 32], 1u << (tile % 32), __ATOMIC_RELEASE);
+        }
+    }
+
+    return true;
+}
+
+/** Consume pending tiles and return their clipped bounding rectangle; no SVC is required. */
+static inline bool shared_region_take_dirty(struct shared_region *region, struct shared_region_rect *rect)
+{
+    if (!region || !rect)
+    {
+        return false;
+    }
+
+    uint32_t left = region->width, top = region->height, right = 0, bottom = 0;
+    for (unsigned word = 0; word < SHARED_REGION_TILE_WORDS; word++)
+    {
+        uint32_t bits = __atomic_exchange_n(&region->dirty[word], 0, __ATOMIC_ACQ_REL);
+        while (bits)
+        {
+            unsigned bit = __builtin_ctz(bits);
+            unsigned tile = word * 32 + bit;
+            unsigned x = (tile % SHARED_REGION_TILE_COLUMNS) * SHARED_REGION_TILE;
+            unsigned y = (tile / SHARED_REGION_TILE_COLUMNS) * SHARED_REGION_TILE;
+            if (x < region->width && y < region->height)
+            {
+                unsigned xend = x + SHARED_REGION_TILE < region->width ? x + SHARED_REGION_TILE : region->width;
+                unsigned yend = y + SHARED_REGION_TILE < region->height ? y + SHARED_REGION_TILE : region->height;
+                left = x < left ? x : left;
+                top = y < top ? y : top;
+                right = xend > right ? xend : right;
+                bottom = yend > bottom ? yend : bottom;
+            }
+
+            bits &= bits - 1;
+        }
+    }
+
+    if (right <= left || bottom <= top)
+    {
+        return false;
+    }
+
+    *rect = (struct shared_region_rect){.x = left, .y = top, .width = right - left, .height = bottom - top};
+    return true;
+}
+
+/** Set backlight brightness (0 off, 255 maximum) without an SVC. */
+static inline bool shared_region_set_brightness(struct shared_region *region, uint32_t brightness)
+{
+    if (!region || !__atomic_load_n(&region->active, __ATOMIC_ACQUIRE) || brightness > 255)
+    {
+        return false;
+    }
+
+    __atomic_store_n(&region->brightness, brightness, __ATOMIC_RELEASE);
+    return true;
+}
+
+static inline uint32_t shared_region_brightness(struct shared_region *region)
+{
+    return region ? __atomic_load_n(&region->brightness, __ATOMIC_ACQUIRE) : 0;
+}
+
+static inline uint16_t shared_region_color(uint8_t red, uint8_t green, uint8_t blue)
+{
+    return (uint16_t)(((red & 0xf8u) << 8) | ((green & 0xfcu) << 3) | (blue >> 3));
+}
+
+static inline uint16_t *shared_region_pixel(struct shared_region *region, uint32_t x, uint32_t y)
+{
+    if (!region || x >= region->width || y >= region->height)
+    {
+        return NULL;
+    }
+
+    return (uint16_t *)((uint8_t *)region->pixels + y * region->stride) + x;
+}
+
 /**
  * @brief Copy a consistent value from a shared view without a syscall.
  * @param view Pointer returned by shared_lookup.
  * @param out Destination for the payload.
  * @param capacity Destination capacity in bytes.
  * @param length Destination for the published length; zero means unpublished.
+ * @param count Optional publication count from the same consistent snapshot.
  * @returns True when a stable value fits; false for invalid arguments or insufficient capacity.
  */
-static inline bool shared_view_read(const struct shared_view *view, void *out, size_t capacity, size_t *length)
+static inline bool shared_view_read_count(const struct shared_view *view, void *out, size_t capacity, size_t *length, uint32_t *count)
 {
     if (!view || !out || !length)
     {
@@ -248,6 +447,7 @@ static inline bool shared_view_read(const struct shared_view *view, void *out, s
         }
 
         size_t len = view->len;
+        uint32_t published = count ? __atomic_load_n(&view->count, __ATOMIC_ACQUIRE) : 0;
         size_t fixed = shared_type_size((enum shared_type)view->type);
         size_t copy = len ? len : fixed;
         if (view->type < SHARED_TYPE_BOOL || view->type > SHARED_TYPE_BYTES || view->max_len > SHARED_VALUE_MAX_SIZE ||
@@ -282,9 +482,20 @@ static inline bool shared_view_read(const struct shared_view *view, void *out, s
         if (sequence == __atomic_load_n(&view->sequence, __ATOMIC_SEQ_CST))
         {
             *length = len;
+            if (count)
+            {
+                *count = published;
+            }
+
             return true;
         }
     }
+}
+
+/** Copy a consistent value without returning its publication count. */
+static inline bool shared_view_read(const struct shared_view *view, void *out, size_t capacity, size_t *length)
+{
+    return shared_view_read_count(view, out, capacity, length, NULL);
 }
 
 /**

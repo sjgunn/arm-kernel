@@ -37,6 +37,7 @@ add_executable(rp2350_kernel
     src/apps/drivers/hx711.c
     src/apps/drivers/max31865.c
     src/apps/drivers/cst816d.c
+    src/apps/drivers/st7789t3.c
     src/apps/counter.c
     src/apps/test.c
     src/apps/thread.c
@@ -105,6 +106,8 @@ target_link_libraries(rp2350_kernel
     hardware_pio
     hardware_spi
     hardware_i2c
+    hardware_pwm
+    hardware_dma
     pico_flash
 )
 

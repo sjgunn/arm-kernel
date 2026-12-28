@@ -34,6 +34,25 @@ static void test_arena_free(void *memory)
 #undef malloc
 #undef free
 
+bool arch_spi_dma_open(unsigned bus)
+{
+    (void)bus;
+    return false;
+}
+
+bool arch_spi_dma_start(unsigned bus, const uint16_t *data, size_t pixels)
+{
+    (void)bus;
+    (void)data;
+    (void)pixels;
+    return false;
+}
+
+void arch_spi_dma_close(unsigned bus)
+{
+    (void)bus;
+}
+
 static unsigned switches;
 static bool checking_fault_order;
 static bool privileged = true;
@@ -585,5 +604,38 @@ int main(void)
     kernel_set_foreground_process(0);
     kernel_current[0] = NULL;
     assert(process_kill(parent));
+
+    parent = process_create_sized("display", entry, NULL, 256);
+    assert(parent);
+    owner = thread_by_id(parent);
+    kernel_current[0] = owner;
+    assert(!shared_region_claim("lcd", 0, 320));
+    assert(!shared_region_claim("lcd", 321, 320));
+    struct shared_region *region = shared_region_claim("lcd", 240, 320);
+    assert(region && region == shared_region_memory() && (uintptr_t)region % 32 == 0);
+    assert(region->width == 240 && region->height == 320 && region->stride == 480 && region->format == SHARED_REGION_RGB565);
+    assert(shared_region_lookup("lcd") == region && !shared_region_lookup("missing"));
+    assert(shared_region_claim("lcd", 240, 320) == region && !shared_region_claim("other", 240, 320));
+    assert(shared_region_lock(region));
+    *shared_region_pixel(region, 239, 319) = shared_region_color(255, 0, 0);
+    assert(*shared_region_pixel(region, 239, 319) == 0xf800 && !shared_region_pixel(region, 240, 0));
+    struct shared_region_rect rect = {.x = 10, .y = 20, .width = 2, .height = 3};
+    assert(shared_region_dirty(region, &rect));
+    rect = (struct shared_region_rect){.x = 11, .y = 22, .width = 3, .height = 2};
+    assert(shared_region_dirty(region, &rect));
+    assert(shared_region_unlock(region));
+    assert(shared_region_take_dirty(region, &rect));
+    assert(rect.x == 0 && rect.y == 0 && rect.width == 32 && rect.height == 32);
+    assert(!shared_region_take_dirty(region, &rect));
+    assert(shared_region_set_brightness(region, 128) && shared_region_brightness(region) == 128);
+    assert(!shared_region_set_brightness(region, 256));
+    rect = (struct shared_region_rect){.x = 239, .y = 319, .width = 1, .height = 1};
+    assert(shared_region_dirty(region, &rect) && shared_region_take_dirty(region, &rect));
+    assert(rect.x == 224 && rect.y == 288 && rect.width == 16 && rect.height == 32);
+    rect = (struct shared_region_rect){.x = 239, .y = 319, .width = 2, .height = 1};
+    assert(!shared_region_dirty(region, &rect));
+    kernel_current[0] = NULL;
+    assert(process_kill(parent));
+    assert(!shared_region_lookup("lcd") && region->generation == 2);
     puts("arena tests passed");
 }

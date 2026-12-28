@@ -101,6 +101,12 @@ enum kernel_syscall
     KERNEL_SYSCALL_BUS_UNLOCK, // Release a kernel-owned peripheral mutex.
     KERNEL_SYSCALL_PROCESS_EXIT_REASON, // Read a recorded process outcome.
     KERNEL_SYSCALL_PROCESS_EXIT_CODE, // Record a nonzero app entry result.
+    KERNEL_SYSCALL_SHARED_REGION_CLAIM,
+    KERNEL_SYSCALL_SHARED_REGION_LOOKUP,
+    KERNEL_SYSCALL_SHARED_REGION_RELEASE,
+    KERNEL_SYSCALL_SPI_DMA_OPEN,
+    KERNEL_SYSCALL_SPI_DMA_WRITE,
+    KERNEL_SYSCALL_SPI_DMA_CLOSE,
 };
 
 /**
@@ -229,6 +235,10 @@ uint32_t arch_spi_set_baudrate(unsigned bus, uint32_t baudrate);
  * @returns Actual baud rate, or zero when invalid or uninitialized.
  */
 uint32_t arch_spi_get_baudrate(unsigned bus);
+
+bool arch_spi_dma_open(unsigned bus);
+bool arch_spi_dma_start(unsigned bus, const uint16_t *data, size_t pixels);
+void arch_spi_dma_close(unsigned bus);
 
 /**
  * @brief Initialize an I2C bus, or change its baud without resetting an initialized bus.

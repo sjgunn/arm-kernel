@@ -6,6 +6,25 @@
 
 #include "../src/kernel.c"
 
+bool arch_spi_dma_open(unsigned bus)
+{
+    (void)bus;
+    return false;
+}
+
+bool arch_spi_dma_start(unsigned bus, const uint16_t *data, size_t pixels)
+{
+    (void)bus;
+    (void)data;
+    (void)pixels;
+    return false;
+}
+
+void arch_spi_dma_close(unsigned bus)
+{
+    (void)bus;
+}
+
 // The message buffer needs nothing from the CPU but the kernel lock
 void *arch_init_stack(void *top, void (*entry)(void *), void *arg)
 {

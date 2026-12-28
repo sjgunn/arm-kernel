@@ -146,7 +146,7 @@ static int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    process_message(SEVERITY_NORMAL, "HX711: [%s] Clock pin = %lu, Data pin = %lu, Gain = %lu, PIO = %lu, SM = %lu, Handle = %lu",
+    process_message(SEVERITY_NORMAL, "[%s] Clock pin = %lu, Data pin = %lu, Gain = %lu, PIO = %lu, SM = %lu, Handle = %lu",
                     key,
                     (unsigned long)clock, (unsigned long)data, (unsigned long)gain,
                     (unsigned long)((handle - 1) / KERNEL_PIO_STATE_MACHINES),
@@ -160,12 +160,12 @@ static int main(int argc, char **argv)
             int32_t value = decode_sample(raw);
             if (shared_publish_result(key, &value, sizeof value) != SHARED_OK)
             {
-                process_message(SEVERITY_CRITICAL, "HX711: Failed to publish result for key %s", key);
+                process_message(SEVERITY_CRITICAL, "[%s] Failed to publish result", key);
             }
 
             else
             {
-                process_printf("HX711: '%s' = %ld\n", key, (long)value);
+                process_printf("'%s' = %ld\n", key, (long)value);
             }
         }
 

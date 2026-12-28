@@ -536,4 +536,5 @@ const struct process app_cst816d = {
              "    [--baud <10000-400000> (Default: 400000hz)]\n"
              "    [--poll <10-1000> (Default: 20ms)]\n"
              "    [--reset <pin>]\n",
-    .entry = main};
+    .entry = main,
+    .stack_size = 1024};

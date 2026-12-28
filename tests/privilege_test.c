@@ -127,6 +127,34 @@ bool arch_pio_close(uint32_t handle)
 }
 
 static uint32_t spi_baud[2];
+static bool dma_open[2], dma_started[2];
+static unsigned dma_closes;
+static const uint16_t *dma_data;
+static size_t dma_pixels;
+
+bool arch_spi_dma_open(unsigned bus)
+{
+    assert(bus < 2 && !dma_open[bus]);
+    dma_open[bus] = true;
+    return true;
+}
+
+bool arch_spi_dma_start(unsigned bus, const uint16_t *data, size_t pixels)
+{
+    assert(bus < 2 && dma_open[bus] && data && pixels);
+    dma_started[bus] = true;
+    dma_data = data;
+    dma_pixels = pixels;
+    return true;
+}
+
+void arch_spi_dma_close(unsigned bus)
+{
+    assert(bus < 2 && dma_open[bus]);
+    dma_open[bus] = false;
+    dma_started[bus] = false;
+    dma_closes++;
+}
 
 uint32_t arch_spi_init(unsigned bus, uint32_t baudrate)
 {
@@ -273,6 +301,27 @@ int main(void)
     struct kernel_mutex *mutex = kernel_shared_memory(&shared_size);
     assert(calls == before_shared + 1);
     assert(shared_size == KERNEL_SHARED_SIZE - KERNEL_SHARED_RESERVED_SIZE);
+    struct shared_region *region = shared_region_claim("lcd", 240, 320);
+    assert(region && shared_region_lookup("lcd") == region && !shared_region_lookup("other"));
+    assert(shared_region_lock(region));
+    *shared_region_pixel(region, 0, 0) = 0x1234;
+    struct shared_region_rect rect = {.x = 1, .y = 2, .width = 3, .height = 4};
+    unsigned before_dirty = calls;
+    assert(shared_region_dirty(region, &rect) && calls == before_dirty);
+    assert(shared_region_set_brightness(region, 42) && shared_region_brightness(region) == 42 && calls == before_dirty);
+    assert(shared_region_unlock(region));
+    assert(shared_region_take_dirty(region, &rect) && rect.x == 0 && rect.y == 0 && calls == before_dirty + 1);
+    assert(!shared_region_lock(NULL));
+    assert(shared_region_release(region) && !shared_region_lookup("lcd"));
+    uint32_t dma = kernel_spi_dma_open(0);
+    assert(dma == 1 && dma_open[0]);
+    uint16_t dma_buffer[2] = {0x1234, 0xabcd};
+    assert(kernel_syscall(KERNEL_SYSCALL_SPI_DMA_WRITE, dma, (uintptr_t)dma_buffer, 2) == 0);
+    assert(dma_started[0] && dma_data == dma_buffer && dma_pixels == 2 && threads[0].state == PROCESS_BLOCKED);
+    kernel_spi_dma_fired(0);
+    assert(threads[0].state == PROCESS_READY);
+    assert(kernel_syscall(KERNEL_SYSCALL_SPI_DMA_WRITE, dma, (uintptr_t)dma_buffer, 2) == 1);
+    assert(!spi_dma[0].active && kernel_spi_dma_close(dma) && dma_closes == 1);
     struct kernel_semaphore *semaphore = (struct kernel_semaphore *)(mutex + 1);
     kernel_mutex_lock(mutex);
     assert(mutex->owner == &threads[0]);
@@ -354,6 +403,9 @@ int main(void)
     unsigned before_fast_read = calls;
     assert(shared_view_read(fast, &fast_read, sizeof fast_read, &fast_length));
     assert(fast_read == 42 && fast_length == sizeof fast_read && calls == before_fast_read);
+    uint32_t fast_count = 0;
+    assert(shared_view_read_count(fast, &fast_read, sizeof fast_read, &fast_length, &fast_count));
+    assert(fast_count == 1 && fast_read == 42 && calls == before_fast_read);
     assert(!kernel_bus_lock(KERNEL_BUS_I2C, 2));
     assert(kernel_bus_lock(KERNEL_BUS_I2C, 0));
     assert(!kernel_bus_try_lock(KERNEL_BUS_I2C, 0));
@@ -458,6 +510,7 @@ int main(void)
     assert(kernel_syscall(999, 0, 0, 0) == 0);
     assert(kernel_message_read(&position, &message) && strcmp(message.text, "unknown syscall") == 0);
 
+    assert(kernel_spi_dma_open(1) == 2 && dma_open[1]);
     before = switches;
     assert(kernel_syscall(KERNEL_SYSCALL_EXIT, 0, 0, 0) == 0);
     assert(threads[0].state == PROCESS_UNUSED && switches == before + 1);
@@ -466,6 +519,7 @@ int main(void)
     assert(!pio_active && pio_closes == 2);
     assert(!gpio_irq_mask && gpio_irq_closes == 2);
     assert(!bus_mutex[KERNEL_BUS_SPI][1].owner);
+    assert(!dma_open[1] && dma_closes == 2);
     threads[0].state = PROCESS_READY;
 
     privileged = true;

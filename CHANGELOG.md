@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.04 (2026-12-28)
+
+### Display and framebuffer
+
+- Added `st7789t3`, a configurable hardware-SPI display driver for the
+  Waveshare 240x320 panel. It supports explicit GPIOs, SPI bus and baud,
+  rotation, optional reset/backlight, inversion, polling, and a color-bar test.
+- Added a named, writable RGB565 framebuffer in MPU-mapped shared RAM:
+  153,600 bytes for 240x320 plus a 64-byte header. Apps can look it up
+  by name, lock it with the existing mutex, draw directly, and mark dirty
+  32x32 tiles without a dedicated SVC.
+- Added PWM backlight control from 0 to 255, configurable at startup or at
+  runtime through the shared region and `st7789t3:brightness`. The driver
+  also publishes width, height and bit depth.
+- Added process-owned SPI DMA with IRQ completion and cleanup. Full-width
+  contiguous frames use one DMA transfer; partial or padded rectangles use
+  one transfer per row. Native 16-bit SPI words remove the per-pixel byte
+  swap. `--no-dma` retains blocking 16-bit SPI for comparison.
+
+### Demos and diagnostics
+
+- Added `test 5 1` (also `test 5`) for a bouncing 4x4 colored square with
+  a 1-pixel black erase border, and `test 5 2` for Doom/PSX-style fire.
+- Added `--fps <0|1-1000>`; zero is uncapped. Foreground output reports
+  render FPS and, for full-frame fire, completed display FPS.
+- Added `test 4 [0-255]` for setting display brightness through shared memory.
+- Added boot-time JEDEC flash identification, manufacturer/type names and
+  capacity reporting, plus system/peripheral clock diagnostics. Invalid flash
+  capacity codes report zero rather than shifting outside the 32-bit range.
+- Published boot metadata in shared memory: `kernel:version`, CPU chip/core,
+  core count, system/peripheral clocks, serial and SRAM size, plus flash
+  manufacturer, type and capacity.
+- Reduced the CST816D process stack to 1 KiB and removed redundant HX711
+  prefixes from process messages.
+
 ## 1.03 (2026-12-26)
 
 ### Scheduling and crash diagnostics

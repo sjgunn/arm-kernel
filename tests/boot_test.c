@@ -16,13 +16,61 @@
 #undef main
 
 static unsigned count;
-static struct message_info messages[20];
+static struct message_info messages[24];
 static jmp_buf boot;
 static bool stdio_started;
 static bool heap_checked;
 static bool console_created;
 static bool registered;
 static const char *names[16] = {"alpha", "beta", NULL};
+
+void flash_do_cmd(const uint8_t *tx, uint8_t *rx, size_t length)
+{
+    assert(length == 4 && tx[0] == 0x9f);
+    rx[1] = 0xef;
+    rx[2] = 0x40;
+    rx[3] = 0x18;
+}
+
+uint32_t clock_get_hz(clock_handle_t clock)
+{
+    return clock == clk_sys ? 350000000 : 175000000;
+}
+
+enum shared_status shared_register_result(const char *key, enum shared_type type, size_t max_len)
+{
+    if (strcmp(key, "cpu:chip") == 0 || strcmp(key, "cpu:core") == 0 || strcmp(key, "cpu:serial") == 0 ||
+        strcmp(key, "flash:manufacturer") == 0 || strcmp(key, "flash:type") == 0)
+    {
+        assert(type == SHARED_TYPE_STRING && max_len > 0);
+    }
+
+    else
+    {
+        assert((strcmp(key, "kernel:version") == 0 && type == SHARED_TYPE_U16) ||
+               ((strcmp(key, "cpu:cores") == 0 || strcmp(key, "cpu:system_clock") == 0 ||
+                 strcmp(key, "cpu:peripheral_clock") == 0 || strcmp(key, "cpu:sram") == 0 ||
+                 strcmp(key, "flash:capacity") == 0) && type == SHARED_TYPE_U32));
+        assert(max_len == 0);
+    }
+
+    return SHARED_OK;
+}
+
+enum shared_status shared_publish_result(const char *key, const void *value, size_t len)
+{
+    if (strcmp(key, "cpu:chip") == 0)
+    {
+        assert(len == strlen("RP2350") && memcmp(value, "RP2350", len) == 0);
+    }
+
+    else
+    {
+        assert(value && len > 0);
+    }
+
+    return SHARED_OK;
+}
 
 static int app_entry(int argc, char **argv)
 {
@@ -50,14 +98,15 @@ TEST_APP(blink);
 TEST_APP(hx711);
 TEST_APP(max31865);
 TEST_APP(cst816d);
+TEST_APP(st7789t3);
 #undef TEST_APP
 
 bool process_register(const struct process *const *apps, size_t count)
 {
     assert(stdio_started && !registered && !console_created);
-    assert(count == 18 && strcmp(apps[0]->name, "attach") == 0 && strcmp(apps[14]->name, "blink") == 0 &&
+    assert(count == 19 && strcmp(apps[0]->name, "attach") == 0 && strcmp(apps[14]->name, "blink") == 0 &&
            strcmp(apps[15]->name, "hx711") == 0 && strcmp(apps[16]->name, "max31865") == 0 &&
-           strcmp(apps[17]->name, "cst816d") == 0);
+           strcmp(apps[17]->name, "cst816d") == 0 && strcmp(apps[18]->name, "st7789t3") == 0);
     registered = true;
     return true;
 }
@@ -124,7 +173,7 @@ uint32_t kernel_service_create(const char *name, process_entry_t entry, void *ar
 
 void kernel_start(void)
 {
-    assert(stdio_started && registered && heap_checked && console_created && count == 17);
+    assert(stdio_started && registered && heap_checked && console_created && count == 23);
     longjmp(boot, 1);
 }
 
@@ -164,18 +213,25 @@ int main(void)
     };
 
     struct heap_info heap = {.size = 262144, .stacks = 2048, .arena_size = 8192, .arena_bytes = 8192, .shared_size = 4096};
-    boot_messages(&cpu, &heap);
-    assert(count == 17);
-    assert(strcmp(text("kernel", 0), "PICO MCU Kernel Version 1.03") == 0);
+    flash_info_t flash = {.manufacturer = 0xef, .memory_type = 0x40, .capacity = 0x18};
+    boot_messages(&cpu, &heap, &flash);
+    assert(count == 23);
+    assert(strcmp(text("kernel", 0), "PICO MCU Kernel Version 1.04") == 0);
     assert(strcmp(text("kernel", 1), "Credit: Scott Gunn, https://github.com/sjgunn/arm-kernel") == 0);
     assert(strcmp(text("cpu", 0), "RP2350 2x Cortex-M33 @ 350 MHz") == 0);
-    assert(strcmp(text("cpu", 1), "Serial E660123456789ABC") == 0);
-    assert(strcmp(text("cpu", 2), "Board pico2; ARMv8-M Mainline; hardware FPU present") == 0);
+    assert(strcmp(text("cpu", 1), "System clock:  350000000 hz") == 0);
+    assert(strcmp(text("cpu", 2), "Peripheral clock: 175000000 hz") == 0);
+    assert(strcmp(text("cpu", 3), "Serial E660123456789ABC") == 0);
+    assert(strcmp(text("cpu", 4), "Board pico2; ARMv8-M Mainline; hardware FPU present") == 0);
     assert(strcmp(text("memory", 0), "SRAM: 520 KiB total (including 8 KiB scratch RAM)") == 0);
     assert(strcmp(text("memory", 1), "Fixed RAM: 320000 bytes; scratch: 8192 bytes") == 0);
     assert(strcmp(text("memory", 2), "Flash: 4096 KiB capacity; firmware 58000 bytes") == 0);
     assert(strcmp(text("memory", 3), "Arena pool: 8192/262144 bytes allocated; 2048 bytes in thread stacks") == 0);
     assert(strcmp(text("memory", 4), "Arena: 8192 bytes/process; shared: 4096 bytes; 256 heap blocks") == 0);
+    assert(strcmp(text("flash", 0), "JEDEC raw: EF 40 18 00") == 0);
+    assert(strcmp(text("flash", 1), "Flash manufacturer: Winbond") == 0);
+    assert(strcmp(text("flash", 2), "Flash type: W25Q") == 0);
+    assert(strcmp(text("flash", 3), "Flash size: 16777216 bytes") == 0);
     assert(strcmp(text("scheduler", 0), "32 process slots; 2048 bytes default stack; 1 ms tick") == 0);
     assert(strcmp(text("protection", 0), "MPU: 8 regions/core; flash + private stack/heap + fixed shared") == 0);
 #if PICO_DEFAULT_UART_BAUD_RATE == 1000000
@@ -196,6 +252,12 @@ int main(void)
     assert(strcmp(text("reset", 1), "Scratch[0-3]: 01234567 89abcdef ffffffff 00000000") == 0);
     assert(strcmp(text("reset", 2), "Scratch[4-7]: 00000001 00000002 00000003 00000004 (SDK reserved)") == 0);
 
+    flash.capacity = 32;
+    count = 0;
+    boot_messages(&cpu, &heap, &flash);
+    assert(strcmp(text("flash", 3), "Flash size: 0 bytes") == 0);
+    flash.capacity = 0x18;
+
     cpu.chip = "RP2350";
     cpu.core = "Cortex-M33";
     cpu.board = "pico2";
@@ -207,18 +269,18 @@ int main(void)
     cpu.firmware_bytes = 39000;
     count = 0;
     cpu.reset_reason = 1;
-    boot_messages(&cpu, &heap);
-    assert(strcmp(text("cpu", 2), "Board pico2; ARMv8-M Mainline; hardware FPU present") == 0);
+    boot_messages(&cpu, &heap, &flash);
+    assert(strcmp(text("cpu", 4), "Board pico2; ARMv8-M Mainline; hardware FPU present") == 0);
     assert(strcmp(text("memory", 0), "SRAM: 520 KiB total (including 8 KiB scratch RAM)") == 0);
     assert(strcmp(text("memory", 2), "Flash: 4096 KiB capacity; firmware 39000 bytes") == 0);
     assert(strcmp(text("reset", 0), "Watchdog reason: 0x01 (timer)") == 0);
     count = 0;
     cpu.reset_reason = 2;
-    boot_messages(&cpu, &heap);
+    boot_messages(&cpu, &heap, &flash);
     assert(strcmp(text("reset", 0), "Watchdog reason: 0x02 (force)") == 0);
     count = 0;
     cpu.reset_reason = 3;
-    boot_messages(&cpu, &heap);
+    boot_messages(&cpu, &heap, &flash);
     assert(strcmp(text("reset", 0), "Watchdog reason: 0x03 (timer+force)") == 0);
 
     count = 0;
@@ -231,7 +293,7 @@ int main(void)
         firmware_main();
     }
 
-    assert(stdio_started && registered && heap_checked && console_created && count == 17);
+    assert(stdio_started && registered && heap_checked && console_created && count == 23);
 
     static const char *long_names[] = {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccc",

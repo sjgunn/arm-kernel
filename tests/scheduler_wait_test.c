@@ -5,6 +5,25 @@
 
 #include "../src/kernel.c"
 
+bool arch_spi_dma_open(unsigned bus)
+{
+    (void)bus;
+    return false;
+}
+
+bool arch_spi_dma_start(unsigned bus, const uint16_t *data, size_t pixels)
+{
+    (void)bus;
+    (void)data;
+    (void)pixels;
+    return false;
+}
+
+void arch_spi_dma_close(unsigned bus)
+{
+    (void)bus;
+}
+
 static unsigned core;
 static uint32_t now;
 static uint32_t kernel_stack_used[KERNEL_CORES] = {128, 64};

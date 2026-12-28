@@ -21,7 +21,8 @@
 #define KERNEL_ARENA_SIZE 8192 // RAM allocated per process; must be a multiple of 32
 #endif
 #define KERNEL_ARENA_GUARD 32                                         // Guard bytes below an aligned process stack.
-#define KERNEL_SHARED_SIZE 16384                                      // Fixed shared RAM size including reserved registry space.
+#define KERNEL_SHARED_REGION_OFFSET 16384                             // Named framebuffer follows the original fixed shared RAM.
+#define KERNEL_SHARED_SIZE (KERNEL_SHARED_REGION_OFFSET + SHARED_REGION_SIZE)
 #define KERNEL_SHARED_RESERVED_SIZE 14336                             // console/process state; public shared RAM starts after this
 #define KERNEL_MAX_HEAP_BLOCKS 256                                    // Maximum private heap block descriptors.
 #define KERNEL_PROCESS_NAME_SIZE 32                                   // Maximum copied process name size.
@@ -181,15 +182,6 @@ struct thread
     bool wait_expired;                           // Whether the latest timed wait reached its deadline.
     bool irq_queued;                             // Whether this thread is queued for IRQ-priority scheduling.
     void *thread_stack_allocation;               // Original allocation pointer for a nested thread stack.
-};
-
-/**
- * @brief Thread mutex and kernel-managed ownership chain.
- */
-struct kernel_mutex
-{
-    struct thread *owner;            // the thread holding it, or NULL when unlocked
-    struct kernel_mutex *next_owned; // kernel-only ownership chain
 };
 
 /**
@@ -688,6 +680,15 @@ uint32_t kernel_spi_set_baudrate(unsigned bus, uint32_t baudrate);
  * @returns Actual baud rate, or zero when invalid or uninitialized.
  */
 uint32_t kernel_spi_get_baudrate(unsigned bus);
+
+/** Claim a process-owned DMA channel for 16-bit SPI writes; returns bus + 1. */
+uint32_t kernel_spi_dma_open(unsigned bus);
+/** Send native RGB565 words through DMA and wait cancelably for completion. */
+bool kernel_spi_dma_write(uint32_t handle, const uint16_t *data, size_t pixels);
+/** Release a process-owned SPI DMA channel. */
+bool kernel_spi_dma_close(uint32_t handle);
+/** Signal DMA completion from the privileged IRQ handler. */
+void kernel_spi_dma_fired(unsigned bus);
 
 /**
  * @brief Initialize an I2C bus, or change its baud without resetting an initialized bus.

@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "hardware/clocks.h"
+#include "hardware/dma.h"
 #include "hardware/exception.h"
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
@@ -95,6 +96,7 @@ struct pio_resource
 static struct pio_resource pio_resources[KERNEL_MAX_PIO]; // SDK state machines in hardware handle order.
 static bool spi_initialized[2]; // Whether each SPI bus was initialized by the kernel.
 static bool i2c_initialized[2]; // Whether each I2C bus was initialized by the kernel.
+static int spi_dma_channel[2] = {-1, -1};
 
 _Static_assert(SIO_GPIO_HI_OE_SET_OFFSET + 4 <= MPU_SIO_GPIO_SIZE, "GPIO output-enable registers must be mapped");
 _Static_assert(SIO_FIFO_ST_OFFSET >= MPU_SIO_GPIO_SIZE, "SIO FIFO must remain privileged");
@@ -113,6 +115,7 @@ _Static_assert(SPI0_BASE < SPI1_BASE && SPI1_BASE < I2C0_BASE && I2C0_BASE < I2C
  */
 static int64_t alarm_callback(alarm_id_t id, void *arg);
 static void gpio_irq_callback(uint gpio, uint32_t events);
+static void dma_irq_callback(void);
 static void mpu_init(void);
 static uint32_t fault_pc(const uint32_t *frame);
 static uint32_t fault_address(uint32_t cfsr);
@@ -141,6 +144,19 @@ static int64_t alarm_callback(alarm_id_t id, void *arg)
 static void gpio_irq_callback(uint gpio, uint32_t events)
 {
     kernel_gpio_irq_fired(gpio, events);
+}
+
+static void dma_irq_callback(void)
+{
+    for (unsigned bus = 0; bus < 2; bus++)
+    {
+        int channel = spi_dma_channel[bus];
+        if (channel >= 0 && dma_channel_get_irq0_status(channel))
+        {
+            dma_channel_acknowledge_irq0(channel);
+            kernel_spi_dma_fired(bus);
+        }
+    }
 }
 
 /**
@@ -394,6 +410,65 @@ uint32_t arch_spi_get_baudrate(unsigned bus)
     uint32_t actual = spi_initialized[bus] ? spi_get_baudrate(bus == 0 ? spi0 : spi1) : 0;
     arch_unlock(lock);
     return actual;
+}
+
+bool arch_spi_dma_open(unsigned bus)
+{
+    if (bus >= 2 || spi_dma_channel[bus] >= 0)
+    {
+        return false;
+    }
+
+    int channel = dma_claim_unused_channel(false);
+    if (channel < 0)
+    {
+        return false;
+    }
+
+    spi_dma_channel[bus] = channel;
+    dma_channel_acknowledge_irq0(channel);
+    dma_channel_set_irq0_enabled(channel, true);
+    return true;
+}
+
+bool arch_spi_dma_start(unsigned bus, const uint16_t *data, size_t pixels)
+{
+    if (bus >= 2 || spi_dma_channel[bus] < 0 || !spi_initialized[bus] || !data || (uintptr_t)data % 2 ||
+        !pixels || pixels > 0x0fffffffu)
+    {
+        return false;
+    }
+
+    spi_inst_t *spi = bus == 0 ? spi0 : spi1;
+    int channel = spi_dma_channel[bus];
+    if (spi_is_busy(spi) || dma_channel_is_busy(channel))
+    {
+        return false;
+    }
+
+    spi_set_format(spi, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+    dma_channel_config config = dma_channel_get_default_config(channel);
+    channel_config_set_transfer_data_size(&config, DMA_SIZE_16);
+    channel_config_set_read_increment(&config, true);
+    channel_config_set_write_increment(&config, false);
+    channel_config_set_dreq(&config, spi_get_dreq(spi, true));
+    dma_channel_configure(channel, &config, &spi_get_hw(spi)->dr, data, dma_encode_transfer_count(pixels), true);
+    return true;
+}
+
+void arch_spi_dma_close(unsigned bus)
+{
+    if (bus >= 2 || spi_dma_channel[bus] < 0)
+    {
+        return;
+    }
+
+    int channel = spi_dma_channel[bus];
+    dma_channel_set_irq0_enabled(channel, false);
+    dma_channel_abort(channel);
+    dma_channel_acknowledge_irq0(channel);
+    dma_channel_unclaim(channel);
+    spi_dma_channel[bus] = -1;
 }
 
 /**
@@ -1008,6 +1083,9 @@ void arch_start(void)
     gpio_set_irq_callback(gpio_irq_callback);
     irq_set_priority(IO_IRQ_BANK0, PICO_DEFAULT_IRQ_PRIORITY);
     irq_set_enabled(IO_IRQ_BANK0, true);
+    irq_add_shared_handler(DMA_IRQ_0, dma_irq_callback, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
+    irq_set_priority(DMA_IRQ_0, PICO_DEFAULT_IRQ_PRIORITY);
+    irq_set_enabled(DMA_IRQ_0, true);
     spin_lock_claim(PICO_SPINLOCK_ID_OS1);
     spin_lock_claim(PICO_SPINLOCK_ID_OS2);
     // The pico-sdk wakes core 1 and has it call start_this_core() on a stack
