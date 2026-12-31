@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.05 (2026-12-31)
+
+### VFS and storage
+
+- Added a queued, SVC-backed VFS and `mount` app for SPI storage. Mounts report
+  detected SD/SDHC identity, requested and actual SPI baud, serial, geometry and
+  partition information in `dmesg`.
+- Added a native FAT32 layer with MBR/FAT32 boot-sector parsing, cluster-chain
+  traversal, 8.3 case flags, relative paths and a system working directory.
+- Added read-only `ls`, `cat` and `hexdump`, plus `cd`, `touch`, `mkdir` and
+  safe removal of empty directories and files. `ls` displays a framed attribute
+  and timestamp view; `fdisk` displays card and partition geometry.
+- Added `vfshex` for mounted-sector inspection and `testdisk` for deterministic
+  file creation. FAT writes allocate cluster chains, update every FAT copy and
+  use ACMD23/CMD25 multi-block writes for contiguous clusters.
+- Published `vfs:mounted`, `vfs:type`, `vfs:size` and `vfs:serial` shared values.
+  SD write statistics can report busy time, maximum block latency and operation
+  counts after the streaming benchmark.
+
+### Sensors and shared data
+
+- Added QMI8658A IMU and MCP3008 ADC drivers with configurable hardware buses,
+  pins and shared-value publication. MCP3008 includes a lock-free sample ring
+  for applications that need every conversion.
+
+### Console and protection
+
+- Added USB mount detection and ANSI terminal-size probing on connection.
+  Terminal dimensions are cached in shared console state for framed apps.
+- Kept GPIO pad configuration privileged. Apps now use kernel GPIO init,
+  function-select and pull SVC helpers, while native GPIO direction and
+  input/output operations remain directly mapped.
+- Restored and documented the 8 KiB per-process arena default; bulk VFS test
+  data is held in kernel/VFS storage rather than enlarging every process.
+
 ## 1.04 (2026-12-28)
 
 ### Display and framebuffer

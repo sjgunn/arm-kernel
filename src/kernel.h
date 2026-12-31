@@ -588,6 +588,9 @@ void *kernel_shared_memory(size_t *size);
  * @returns Result of the operation.
  */
 void *kernel_shared_region(size_t *size);
+bool kernel_gpio_pulls(unsigned pin, bool up, bool down);
+bool kernel_gpio_init(unsigned pin);
+bool kernel_gpio_set_function(unsigned pin, unsigned function);
 
 /**
  * @brief Perform console write for the kernel.

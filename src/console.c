@@ -14,6 +14,7 @@
 #include "pico/stdlib.h"
 
 #define IDLE_SLEEP_MS 10 // how long the thread sleeps when no key is waiting
+#define USB_EVENT_CAPACITY 8
 
 static char line[CONSOLE_LINE_SIZE + 1];                          // the command line typed so far
 static size_t length;                                             // how many characters are in it
@@ -31,6 +32,47 @@ static unsigned history_next;                                     // Next histor
 static unsigned history_position;                                 // Distance from draft to the selected history entry.
 static char draft[CONSOLE_LINE_SIZE + 1];                         // Unsaved command retained while browsing history.
 static size_t draft_cursor;                                       // Cursor position retained while browsing history.
+static void (*usb_callback)(bool connected);
+static uint8_t usb_mounted;
+static uint8_t usb_events[USB_EVENT_CAPACITY];
+static uint32_t usb_read, usb_write;
+
+void console_set_usb_callback(void (*callback)(bool connected))
+{
+    usb_callback = callback;
+}
+
+void console_usb_event(bool connected)
+{
+    if (__atomic_exchange_n(&usb_mounted, connected, __ATOMIC_RELAXED) == connected)
+    {
+        return;
+    }
+
+    uint32_t write = __atomic_load_n(&usb_write, __ATOMIC_RELAXED);
+    uint32_t read = __atomic_load_n(&usb_read, __ATOMIC_ACQUIRE);
+    if (write - read == USB_EVENT_CAPACITY)
+    {
+        __atomic_store_n(&usb_events[(write - 1) % USB_EVENT_CAPACITY], connected, __ATOMIC_RELAXED);
+        return;
+    }
+
+    __atomic_store_n(&usb_events[write % USB_EVENT_CAPACITY], connected, __ATOMIC_RELAXED);
+    __atomic_store_n(&usb_write, write + 1, __ATOMIC_RELEASE);
+}
+
+static void console_poll_usb(void)
+{
+    while (usb_read != __atomic_load_n(&usb_write, __ATOMIC_ACQUIRE))
+    {
+        bool connected = __atomic_load_n(&usb_events[usb_read % USB_EVENT_CAPACITY], __ATOMIC_RELAXED);
+        __atomic_store_n(&usb_read, usb_read + 1, __ATOMIC_RELEASE);
+        if (usb_callback)
+        {
+            usb_callback(connected);
+        }
+    }
+}
 
 /**
  * @brief Return the console mutex stored in reserved shared RAM.
@@ -765,6 +807,109 @@ void console_printf(const char *format, ...)
     console_write(text);
 }
 
+size_t console_read(char *out, size_t capacity, uint32_t timeout_ms)
+{
+    if (!out || !capacity)
+    {
+        return 0;
+    }
+
+    size_t read = 0;
+    uint32_t start = kernel_ticks();
+    uint32_t limit = timeout_ms / KERNEL_TICK_MS + (timeout_ms % KERNEL_TICK_MS != 0);
+    for (;;)
+    {
+        int character = getchar_timeout_us(0);
+        if (character >= 0)
+        {
+            out[read++] = (char)character;
+            if (read == capacity)
+            {
+                break;
+            }
+        }
+
+        if ((!limit && character < 0) || (limit && (uint32_t)(kernel_ticks() - start) >= limit))
+        {
+            break;
+        }
+
+        if (character < 0)
+        {
+            thread_sleep(KERNEL_TICK_MS);
+        }
+    }
+
+    return read;
+}
+
+static bool console_cursor_position(const char *response, size_t length, uint16_t *rows, uint16_t *columns)
+{
+    for (size_t i = 0; i + 1 < length; i++)
+    {
+        if ((unsigned char)response[i] != 0x1b || response[i + 1] != '[')
+        {
+            continue;
+        }
+
+        unsigned row = 0, column = 0;
+        bool separator = false;
+        for (size_t index = i + 2; index < length; index++)
+        {
+            unsigned char c = (unsigned char)response[index];
+            if (c >= '0' && c <= '9')
+            {
+                unsigned *value = separator ? &column : &row;
+                unsigned digit = c - '0';
+                if (*value > (65535u - digit) / 10)
+                {
+                    break;
+                }
+
+                *value = *value * 10 + digit;
+            }
+
+            else if (c == ';' && !separator)
+            {
+                separator = true;
+            }
+
+            else
+            {
+                if (c == 'R' && separator && row && column)
+                {
+                    *rows = (uint16_t)row;
+                    *columns = (uint16_t)column;
+                    return true;
+                }
+
+                break;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool console_terminal_size(uint32_t timeout_ms, uint16_t *rows, uint16_t *columns)
+{
+    if (!rows || !columns)
+    {
+        return false;
+    }
+
+    console_lock();
+    console_write("\x1b"
+                  "7\x1b[999;999H\x1b[6n\x1b"
+                  "8");
+    kernel_console_drain();
+    console_unlock();
+
+    char response[32];
+    size_t length = console_read(response, sizeof response, timeout_ms);
+    return console_cursor_position(response, length, rows, columns);
+}
+
 /**
  * @brief Run the trusted console service and dispatch input to the current foreground process.
  * @param arg Opaque entry argument.
@@ -785,6 +930,7 @@ void console_thread(void *arg)
     for (;;)
     {
         kernel_console_drain();
+        console_poll_usb();
         int character = getchar_timeout_us(0); // negative if no key is waiting
 
         console_lock();

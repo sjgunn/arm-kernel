@@ -74,6 +74,7 @@ enum kernel_syscall
     KERNEL_SYSCALL_SHARED_REGISTER, // System call for shared register.
     KERNEL_SYSCALL_SHARED_PUBLISH, // System call for shared publish.
     KERNEL_SYSCALL_SHARED_READ, // System call for shared read.
+    KERNEL_SYSCALL_VFS, // System call for shared read.
     KERNEL_SYSCALL_SHARED_SNAPSHOT, // System call for shared snapshot.
     KERNEL_SYSCALL_SHARED_COUNT, // System call for shared count.
     KERNEL_SYSCALL_SHARED_INFO, // System call for shared info.
@@ -107,6 +108,8 @@ enum kernel_syscall
     KERNEL_SYSCALL_SPI_DMA_OPEN,
     KERNEL_SYSCALL_SPI_DMA_WRITE,
     KERNEL_SYSCALL_SPI_DMA_CLOSE,
+    KERNEL_SYSCALL_GPIO_PULLS,
+    KERNEL_SYSCALL_GPIO_CONFIG,
 };
 
 /**
@@ -154,6 +157,8 @@ void arch_set_privilege(bool privileged);
  * @returns None.
  */
 void arch_set_process_memory(uintptr_t stack, size_t stack_size, uintptr_t heap, size_t heap_size);
+bool arch_gpio_pulls(unsigned pin, bool up, bool down);
+bool arch_gpio_config(unsigned pin, unsigned function, bool init);
 
 /**
  * @brief Check whether an address range is wholly within executable flash.

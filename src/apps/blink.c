@@ -64,7 +64,7 @@ static int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    gpio_init(BLINK_PIN);
+    kernel_gpio_init(BLINK_PIN);
     gpio_set_dir(BLINK_PIN, GPIO_OUT);
 
     if (use_alarm && !(alarm = kernel_alarm_create(period)))

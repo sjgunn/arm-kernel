@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "arch.h"
+#include "vfs/vfs.h"
 #include "pico.h"
 
 #define IDLE_STACK_SIZE 128                                                                                         // Dedicated stack size for each idle thread.
@@ -68,6 +69,8 @@ static size_t console_queue(const char *text, size_t size);
 static void report_process_fault(const char *name, uint32_t id, uint32_t cfsr, uint32_t address, uint32_t pc, unsigned kind, const char *reason, bool visible);
 static bool process_writable(const struct thread *t, uintptr_t address, size_t size);
 static bool process_readable(const struct thread *t, uintptr_t address, size_t size);
+static bool vfs_readable(const void *context, uintptr_t address, size_t size);
+static bool vfs_writable(const void *context, uintptr_t address, size_t size);
 static bool process_string(const struct thread *t, const char *text, size_t limit, bool writable);
 static struct thread *process_owner(const struct thread *t);
 static bool heap_free_block(struct thread *owner, void *memory);
@@ -966,6 +969,16 @@ static bool process_readable(const struct thread *t, uintptr_t address, size_t s
 {
     return process_writable(t, address, size) || arch_flash_contains(address, size) ||
            range_contains((uintptr_t)shared_memory + KERNEL_SHARED_SIZE, SHARED_CACHE_REGION_SIZE, address, size);
+}
+
+static bool vfs_readable(const void *context, uintptr_t address, size_t size)
+{
+    return process_readable((const struct thread *)context, address, size);
+}
+
+static bool vfs_writable(const void *context, uintptr_t address, size_t size)
+{
+    return process_writable((const struct thread *)context, address, size);
 }
 
 /**
@@ -3872,6 +3885,18 @@ static uintptr_t kernel_syscall(enum kernel_syscall number, uintptr_t a, uintptr
 
         return b && c < SHARED_VALUE_HEADER_SIZE ? SHARED_TOO_SMALL : SHARED_INVALID;
 
+    case KERNEL_SYSCALL_GPIO_PULLS:
+        return arch_gpio_pulls(a, b, c);
+
+    case KERNEL_SYSCALL_GPIO_CONFIG:
+        return arch_gpio_config(a, b, c);
+
+    case KERNEL_SYSCALL_VFS:
+    {
+        struct vfs_access access = {caller, vfs_readable, vfs_writable};
+        return vfs_syscall(&access, (enum vfs_operation)a, b);
+    }
+
     case KERNEL_SYSCALL_SHARED_SNAPSHOT:
         if (b && c >= SHARED_VALUE_HEADER_SIZE &&
             process_writable(caller, b, c > SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE ? SHARED_VALUE_HEADER_SIZE + SHARED_VALUE_MAX_SIZE : c))
@@ -5222,6 +5247,21 @@ void *kernel_shared_memory(size_t *size)
 
     *size = KERNEL_SHARED_SIZE - KERNEL_SHARED_RESERVED_SIZE;
     return shared_memory + KERNEL_SHARED_RESERVED_SIZE;
+}
+
+bool kernel_gpio_pulls(unsigned pin, bool up, bool down)
+{
+    return arch_privileged() ? arch_gpio_pulls(pin, up, down) : CALL(GPIO_PULLS, pin, up, down);
+}
+
+bool kernel_gpio_init(unsigned pin)
+{
+    return arch_privileged() ? arch_gpio_config(pin, 0, true) : CALL(GPIO_CONFIG, pin, 0, true);
+}
+
+bool kernel_gpio_set_function(unsigned pin, unsigned function)
+{
+    return arch_privileged() ? arch_gpio_config(pin, function, false) : CALL(GPIO_CONFIG, pin, function, false);
 }
 
 /**

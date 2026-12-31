@@ -119,11 +119,11 @@ static int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    gpio_init(clock);
-    gpio_init(data);
+    kernel_gpio_init(clock);
+    kernel_gpio_init(data);
     gpio_set_dir(clock, GPIO_OUT);
     gpio_put(clock, 0);
-    gpio_pull_down(clock);
+    kernel_gpio_pulls(clock, false, true);
     gpio_set_dir(data, GPIO_IN);
 
     struct kernel_pio_config config = {

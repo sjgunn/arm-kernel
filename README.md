@@ -6,8 +6,8 @@ unprivileged and have private stacks and heaps. The trusted console starts at
 boot and provides UART and optional USB serial access.
 
 RP2040 and RP2350 RISC-V are not supported. The `v0.1` branch is the earlier
-snapshot; `main` is the current implementation (1.04). See
-[CHANGELOG.md](CHANGELOG.md) for the differences between 1.00, 1.01, 1.02, 1.03 and 1.04.
+snapshot; `main` is the current implementation (1.05). See
+[CHANGELOG.md](CHANGELOG.md) for the differences from 1.00 through 1.05.
 
 ## Why this project exists
 
@@ -93,6 +93,48 @@ and 1. The SDK raises core voltage to 1.30 V if necessary; stability is not
 guaranteed on every chip. Flash runs at 50 MHz and the USB PLL remains 48 MHz.
 Omit `-DOVERCLOCK=ON` to use the SDK stock clock.
 
+## VFS and SD cards
+
+The `mount` app attaches SPI storage to the kernel VFS:
+
+```text
+mount --type spi --spi 1 --sclk 26 --mosi 27 --miso 24 --cs 25
+mount --status
+mount --unmount
+fdisk
+```
+
+Successful mounts record the detected device type, product, revision,
+manufacturer/OEM, serial, sector size/count and capacity in `dmesg`.
+
+The built-in filesystem layer currently supports FAT32 short filenames. The
+VFS owns a system working directory, used by relative paths:
+
+```text
+ls
+cd /folder
+cat file.txt
+touch new.txt
+mkdir folder
+cd folder
+cd ..
+rm new.txt
+cd /
+```
+
+Create and inspect deterministic test data with:
+
+```text
+testdisk --size 8192 --file sample.txt
+cat sample.txt
+hexdump sample.txt
+vfshex 0
+```
+
+`touch` creates an empty FAT32 8.3 file, `mkdir` creates a directory, and
+`rm` removes empty files or directories. Long filenames, file-content writes,
+and recursive removal are not supported yet.
+
 ## Console
 
 UART0 is GP0 TX / GP1 RX, 8N1. Connect a 3.3 V UART adapter with crossed TX/RX
@@ -167,12 +209,13 @@ stack and heap, and fixed shared RAM; stacks and heaps are non-executable.
 The Cortex-M33 `PSPLIM` and stack-fill checks detect stack overflow.
 Known process faults are logged and terminate only the affected process.
 
-The GPIO IO/PADS registers and their atomic aliases are mapped as device
-memory so native SDK GPIO calls work without an SVC per toggle. The GPIO
-coprocessor is enabled on both cores. GPIO pins are shared between apps;
-the kernel does not reserve individual pins. The SIO FIFO and spinlocks remain
-privileged. `blink` uses GPIO25 on Pico 2; Pico 2 W uses a wireless-chip LED
-instead and is not supported by that app.
+The GPIO IO registers and their atomic aliases are mapped as device memory, so
+native direction/output/input calls need no SVC per toggle. Pad registers
+remain privileged: apps use `kernel_gpio_init`, `kernel_gpio_set_function`
+and `kernel_gpio_pulls`. The GPIO coprocessor is enabled on both cores. Pins
+are shared between apps. The SIO FIFO and spinlocks remain privileged.
+`blink` uses GPIO25 on Pico 2; Pico 2 W uses a wireless-chip LED instead and
+is not supported by that app.
 
 `kernel_gpio_irq_open(pin, events)` claims rising/falling GPIO edges for a
 process; `kernel_gpio_irq_wait(handle, timeout_ms)` wakes on an event or

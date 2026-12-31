@@ -42,7 +42,7 @@
 #define MPU_HEAP_REGION 2 // MPU region for the current process heap.
 #define MPU_SHARED_REGION 3 // MPU region for fixed shared RAM.
 #define MPU_IO_REGION 4 // MPU region for GPIO IO bank and aliases.
-#define MPU_PADS_REGION 5 // MPU region for GPIO pads and aliases.
+#define MPU_FIXED_SHARED_REGION 5 // MPU region for fixed shared RAM; pad registers remain privileged.
 #define MPU_SIO_GPIO_REGION 6 // MPU region for SIO GPIO registers.
 #define MPU_PERIPHERAL_REGION 7 // MPU region for SPI, I2C, ADC and PWM register blocks.
 #define MPU_GPIO_BANK_SIZE 0x4000 // GPIO bank size including atomic aliases.
@@ -572,14 +572,44 @@ static void mpu_init(void)
     mpu_region(MPU_FLASH_REGION, XIP_BASE, PICO_FLASH_SIZE_BYTES, false, false);
     size_t shared_size;
     void *shared = kernel_shared_region(&shared_size);
-    mpu_region(MPU_SHARED_REGION, (uintptr_t)shared, shared_size, true, false);
+    mpu_region(MPU_FIXED_SHARED_REGION, (uintptr_t)shared, shared_size, true, false);
     mpu_region(MPU_IO_REGION, IO_BANK0_BASE, MPU_GPIO_BANK_SIZE, true, true);
-    mpu_region(MPU_PADS_REGION, PADS_BANK0_BASE, MPU_GPIO_BANK_SIZE, true, true);
     // GPIO input/output registers; the FIFO and spinlocks remain privileged.
     mpu_region(MPU_SIO_GPIO_REGION, SIO_BASE, MPU_SIO_GPIO_SIZE, true, true);
     mpu_region(MPU_PERIPHERAL_REGION, SPI0_BASE, MPU_PERIPHERAL_SIZE, true, true);
     MPU_REG(M33_MPU_CTRL_OFFSET) = M33_MPU_CTRL_PRIVDEFENA_BITS | M33_MPU_CTRL_ENABLE_BITS;
     __asm volatile("dsb\n isb" : : : "memory");
+}
+
+bool arch_gpio_pulls(unsigned pin, bool up, bool down)
+{
+    if (pin >= NUM_BANK0_GPIOS)
+    {
+        return false;
+    }
+
+    gpio_set_pulls(pin, up, down);
+    return true;
+}
+
+bool arch_gpio_config(unsigned pin, unsigned function, bool init)
+{
+    if (pin >= NUM_BANK0_GPIOS || (!init && function > GPIO_FUNC_NULL))
+    {
+        return false;
+    }
+
+    if (init)
+    {
+        gpio_init(pin);
+    }
+
+    else
+    {
+        gpio_set_function(pin, (gpio_function_t)function);
+    }
+
+    return true;
 }
 
 /**

@@ -393,10 +393,10 @@ static int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    gpio_set_function(mosi_pin, GPIO_FUNC_SPI);
-    gpio_set_function(miso_pin, GPIO_FUNC_SPI);
-    gpio_set_function(sclk_pin, GPIO_FUNC_SPI);
-    gpio_init(cs_pin);
+    kernel_gpio_set_function(mosi_pin, GPIO_FUNC_SPI);
+    kernel_gpio_set_function(miso_pin, GPIO_FUNC_SPI);
+    kernel_gpio_set_function(sclk_pin, GPIO_FUNC_SPI);
+    kernel_gpio_init(cs_pin);
     gpio_set_dir(cs_pin, GPIO_OUT);
     gpio_put(cs_pin, 1);
 

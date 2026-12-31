@@ -285,7 +285,7 @@ static void output_pin(uint32_t pin, bool value)
 {
     if (pin != ST7789_PIN_NONE)
     {
-        gpio_init(pin);
+        kernel_gpio_init(pin);
         gpio_put(pin, value);
         gpio_set_dir(pin, GPIO_OUT);
     }
@@ -335,7 +335,7 @@ static bool backlight_init(const struct st7789_config *config)
     backlight(config, 0);
     pwm_set_enabled(slice, true);
     kernel_bus_unlock(KERNEL_BUS_PWM, slice);
-    gpio_set_function(config->bl, GPIO_FUNC_PWM);
+    kernel_gpio_set_function(config->bl, GPIO_FUNC_PWM);
     return true;
 }
 
@@ -558,8 +558,8 @@ static int main(int argc, char **argv)
     }
 
     config.baud = actual;
-    gpio_set_function(config.mosi, GPIO_FUNC_SPI);
-    gpio_set_function(config.clk, GPIO_FUNC_SPI);
+    kernel_gpio_set_function(config.mosi, GPIO_FUNC_SPI);
+    kernel_gpio_set_function(config.clk, GPIO_FUNC_SPI);
 
     output_pin(config.cs, true);
     output_pin(config.dc, false);

@@ -9,6 +9,7 @@
 #define CONSOLE_HISTORY_SIZE 25 // Number of recent commands retained in RAM.
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define RESET "\x1b[0m"
@@ -30,6 +31,10 @@
  * @returns None.
  */
 void console_thread(void *arg);
+
+void console_set_usb_callback(void (*callback)(bool connected));
+
+void console_usb_event(bool connected);
 
 /**
  * @brief Acquire the console output lock, draining queued output while waiting.
@@ -57,5 +62,9 @@ void console_write(const char *text);
  * @returns None.
  */
 void console_printf(const char *format, ...);
+
+size_t console_read(char *out, size_t capacity, uint32_t timeout_ms);
+
+bool console_terminal_size(uint32_t timeout_ms, uint16_t *rows, uint16_t *columns);
 
 #endif

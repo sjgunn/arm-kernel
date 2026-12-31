@@ -23,6 +23,9 @@ add_executable(rp2350_kernel
     src/console.c
     src/process.c
     src/startup.c
+    src/vfs/vfs.c
+    src/vfs/sd_spi.c
+    src/vfs/fat32/fat32.c
     src/apps/system/help.c
     src/apps/system/top.c
     src/apps/system/usbboot.c
@@ -34,10 +37,23 @@ add_executable(rp2350_kernel
     src/apps/system/shared.c
     src/apps/system/startup.c
     src/apps/system/watch.c
+    src/apps/system/ls.c
+    src/apps/system/cd.c
+    src/apps/system/cat.c
+    src/apps/system/touch.c
+    src/apps/system/fdisk.c
+    src/apps/system/mkdir.c
+    src/apps/system/rm.c
     src/apps/drivers/hx711.c
     src/apps/drivers/max31865.c
     src/apps/drivers/cst816d.c
     src/apps/drivers/st7789t3.c
+    src/apps/drivers/qmi8658a.c
+    src/apps/drivers/mcp3008.c
+    src/apps/vfshex.c
+    src/apps/testdisk.c
+    src/apps/system/mount.c
+    src/apps/system/hexdump.c
     src/apps/counter.c
     src/apps/test.c
     src/apps/thread.c
@@ -46,6 +62,7 @@ add_executable(rp2350_kernel
 
 # Process translation units use static main; the firmware main remains global.
 target_compile_options(rp2350_kernel PRIVATE -Wall -Wextra -Wdouble-promotion -Wno-main)
+target_include_directories(rp2350_kernel PRIVATE src/vfs)
 
 # Let malloc() return NULL when memory runs out, so that the kernel can
 # report it to the caller. The pico-sdk's default is to halt the whole system.

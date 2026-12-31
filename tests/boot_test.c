@@ -21,6 +21,7 @@ static jmp_buf boot;
 static bool stdio_started;
 static bool heap_checked;
 static bool console_created;
+static bool vfs_created;
 static bool registered;
 static const char *names[16] = {"alpha", "beta", NULL};
 
@@ -99,14 +100,28 @@ TEST_APP(hx711);
 TEST_APP(max31865);
 TEST_APP(cst816d);
 TEST_APP(st7789t3);
+TEST_APP(vfshex);
+TEST_APP(testdisk);
+TEST_APP(mount);
+TEST_APP(ls);
+TEST_APP(cd);
+TEST_APP(cat);
+TEST_APP(touch);
+TEST_APP(fdisk);
+TEST_APP(hexdump);
+TEST_APP(mkdir);
+TEST_APP(rm);
+TEST_APP(qmi8658a);
+TEST_APP(mcp3008);
 #undef TEST_APP
 
 bool process_register(const struct process *const *apps, size_t count)
 {
     assert(stdio_started && !registered && !console_created);
-    assert(count == 19 && strcmp(apps[0]->name, "attach") == 0 && strcmp(apps[14]->name, "blink") == 0 &&
+    assert(count == 32 && strcmp(apps[0]->name, "attach") == 0 && strcmp(apps[14]->name, "blink") == 0 &&
            strcmp(apps[15]->name, "hx711") == 0 && strcmp(apps[16]->name, "max31865") == 0 &&
-           strcmp(apps[17]->name, "cst816d") == 0 && strcmp(apps[18]->name, "st7789t3") == 0);
+           strcmp(apps[17]->name, "cst816d") == 0 && strcmp(apps[18]->name, "st7789t3") == 0 &&
+           strcmp(apps[31]->name, "mcp3008") == 0);
     registered = true;
     return true;
 }
@@ -151,6 +166,29 @@ void console_thread(void *arg)
     (void)arg;
 }
 
+void vfs_thread(void *arg)
+{
+    (void)arg;
+}
+
+void console_set_usb_callback(void (*callback)(bool connected))
+{
+    assert(callback);
+}
+
+bool console_terminal_size(uint32_t timeout_ms, uint16_t *rows, uint16_t *columns)
+{
+    (void)timeout_ms;
+    (void)rows;
+    (void)columns;
+    return false;
+}
+
+void console_printf(const char *format, ...)
+{
+    (void)format;
+}
+
 void kernel_cpu_info(struct cpu_info *info)
 {
     assert(!stdio_started);
@@ -166,14 +204,24 @@ void kernel_heap_info(struct heap_info *info)
 
 uint32_t kernel_service_create(const char *name, process_entry_t entry, void *arg, size_t size)
 {
-    assert(strcmp(name, "console") == 0 && entry == console_thread && !arg && size == 2048);
-    console_created = true;
+    if (strcmp(name, "console") == 0)
+    {
+        assert(entry == console_thread && !arg && size == 2048);
+        console_created = true;
+    }
+
+    else
+    {
+        assert(strcmp(name, "vfs") == 0 && entry == vfs_thread && !arg && size == 6144);
+        vfs_created = true;
+    }
+
     return 1;
 }
 
 void kernel_start(void)
 {
-    assert(stdio_started && registered && heap_checked && console_created && count == 23);
+    assert(stdio_started && registered && heap_checked && console_created && vfs_created && count == 23);
     longjmp(boot, 1);
 }
 
@@ -216,7 +264,7 @@ int main(void)
     flash_info_t flash = {.manufacturer = 0xef, .memory_type = 0x40, .capacity = 0x18};
     boot_messages(&cpu, &heap, &flash);
     assert(count == 23);
-    assert(strcmp(text("kernel", 0), "PICO MCU Kernel Version 1.04") == 0);
+    assert(strcmp(text("kernel", 0), "PICO MCU Kernel Version 1.05") == 0);
     assert(strcmp(text("kernel", 1), "Credit: Scott Gunn, https://github.com/sjgunn/arm-kernel") == 0);
     assert(strcmp(text("cpu", 0), "RP2350 2x Cortex-M33 @ 350 MHz") == 0);
     assert(strcmp(text("cpu", 1), "System clock:  350000000 hz") == 0);

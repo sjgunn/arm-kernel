@@ -388,15 +388,15 @@ static int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    gpio_set_function(sda, GPIO_FUNC_I2C);
-    gpio_set_function(scl, GPIO_FUNC_I2C);
-    gpio_pull_up(sda);
-    gpio_pull_up(scl);
+    kernel_gpio_set_function(sda, GPIO_FUNC_I2C);
+    kernel_gpio_set_function(scl, GPIO_FUNC_I2C);
+    kernel_gpio_pulls(sda, true, false);
+    kernel_gpio_pulls(scl, true, false);
 
     // Reset the controller if a valid reset pin is specified
     if (reset != 99)
     {
-        gpio_init(reset);
+        kernel_gpio_init(reset);
         gpio_put(reset, 1);
         gpio_set_dir(reset, GPIO_OUT);
         gpio_put(reset, 0);
@@ -429,7 +429,7 @@ static int main(int argc, char **argv)
     uint32_t irq_handle = 0;
     if (irq_enabled)
     {
-        gpio_init(irq);
+        kernel_gpio_init(irq);
         gpio_set_dir(irq, GPIO_IN);
         irq_handle = kernel_gpio_irq_open(irq, KERNEL_GPIO_IRQ_RISE | KERNEL_GPIO_IRQ_FALL);
         if (!irq_handle)

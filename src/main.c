@@ -5,10 +5,30 @@
 #include "kernel.h"
 #include "process.h"
 #include "helper.h"
+#include "vfs/vfs.h"
 
 #include <string.h>
 
-#define KERNEL_VERSION 104
+#if defined(LIB_PICO_STDIO_USB) && LIB_PICO_STDIO_USB
+#ifdef PICO_ON_DEVICE
+#include "tusb.h"
+#else
+void tud_mount_cb(void);
+void tud_umount_cb(void);
+#endif
+
+void tud_mount_cb(void)
+{
+    console_usb_event(true);
+}
+
+void tud_umount_cb(void)
+{
+    console_usb_event(false);
+}
+#endif
+
+#define KERNEL_VERSION 105
 #define BOOT_APP_LINE_WIDTH 128
 #define BOOT_APP_TEXT_WIDTH (BOOT_APP_LINE_WIDTH - (sizeof("[4294967.295] console: ") - 1))
 
@@ -31,6 +51,19 @@ extern const struct process app_hx711;    // App hx711.
 extern const struct process app_max31865; // App max31865.
 extern const struct process app_cst816d;  // App cst816d.
 extern const struct process app_st7789t3;
+extern const struct process app_vfshex;
+extern const struct process app_testdisk;
+extern const struct process app_mount;
+extern const struct process app_ls;
+extern const struct process app_cd;
+extern const struct process app_cat;
+extern const struct process app_touch;
+extern const struct process app_fdisk;
+extern const struct process app_hexdump;
+extern const struct process app_mkdir;
+extern const struct process app_rm;
+extern const struct process app_qmi8658a; // App qmi8658a.
+extern const struct process app_mcp3008;
 
 typedef struct
 {
@@ -60,7 +93,19 @@ static const struct process *const processes[] = {
     &app_max31865,
     &app_cst816d,
     &app_st7789t3,
-}; // Processes to register.
+    &app_vfshex,
+    &app_testdisk,
+    &app_mount,
+    &app_ls,
+    &app_cd,
+    &app_cat,
+    &app_touch,
+    &app_fdisk,
+    &app_hexdump,
+    &app_mkdir,
+    &app_rm,
+    &app_qmi8658a,
+    &app_mcp3008}; // Processes to register.
 
 /**
  * @brief Translate the watchdog reset reason into a readable label.
@@ -214,6 +259,26 @@ static void boot_messages(const struct cpu_info *cpu, const struct heap_info *he
     boot_apps();
 }
 
+static void usb_connection_changed(bool connected)
+{
+    kernel_message("usb", SEVERITY_NORMAL, "USB %s", connected ? "connected" : "disconnected");
+
+    if (connected)
+    {
+        uint16_t rows, columns;
+        for (int i = 0; i < 5; i++)
+        {
+            if (console_terminal_size(50, &rows, &columns))
+            {
+                kernel_message("console", SEVERITY_NORMAL, "Terminal Detected: %u rows x %u columns", (unsigned)rows, (unsigned)columns);
+                break;
+            }
+        }
+
+        console_printf("\r\nConsole Ready\n> ");
+    }
+}
+
 /**
  * @brief Initialize the board, create the trusted console service, and start the scheduler.
  * @returns Never returns while the scheduler is running.
@@ -222,6 +287,9 @@ int main(void)
 {
     struct cpu_info cpu;
     kernel_cpu_info(&cpu); // capture the reset and watchdog scratch registers before stdio starts
+
+    console_set_usb_callback(usb_connection_changed);
+
     stdio_init_all();
 
     if (!process_register(processes, sizeof processes / sizeof processes[0]))
@@ -232,6 +300,11 @@ int main(void)
     if (!kernel_service_create("console", console_thread, NULL, 2048))
     {
         panic("could not create console service");
+    }
+
+    if (!kernel_service_create("vfs", vfs_thread, NULL, 6144))
+    {
+        panic("could not create vfs service");
     }
 
     struct heap_info heap;
